@@ -6,8 +6,8 @@
     "type": "offline"
   },
   "server": {
-    "ip": "51.89.173.152",
-    "port": 10242,
+    "ip": "play.bdzonemc.com",
+    "port": 25565,
     "version": "1.21.11",
     "try-creative": false
   },

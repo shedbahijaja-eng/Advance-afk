@@ -1185,6 +1185,86 @@ function getReconnectDelay() {
   return delay + jitter;
 }
 
+const FALLBACK_VALID_PACKETS = {
+  configuration: new Set([
+    "settings",
+    "cookie_response",
+    "custom_payload",
+    "finish_configuration",
+    "keep_alive",
+    "pong",
+    "resource_pack_receive",
+    "select_known_packs",
+    "custom_click_action",
+    "accept_code_of_conduct",
+  ]),
+  login: new Set([
+    "login_start",
+    "encryption_begin",
+    "login_plugin_response",
+    "login_acknowledged",
+    "cookie_response",
+  ]),
+  handshaking: new Set(["set_protocol", "legacy_server_list_ping"]),
+};
+
+const packetAllowlistCache = new Map();
+
+function getAllowedPacketsForState(version, state) {
+  const key = `${version || "default"}:${state}`;
+  if (packetAllowlistCache.has(key)) return packetAllowlistCache.get(key);
+  try {
+    if (version) {
+      const mcData = require("minecraft-data")(version);
+      const mappings =
+        mcData?.protocol?.[state]?.toServer?.types?.packet?.[1]?.[0]?.type?.[1]
+          ?.mappings;
+      if (mappings) {
+        const set = new Set(Object.values(mappings));
+        packetAllowlistCache.set(key, set);
+        return set;
+      }
+    }
+  } catch (_) {
+    // use fallback below
+  }
+  const fallback = FALLBACK_VALID_PACKETS[state] || null;
+  if (fallback) packetAllowlistCache.set(key, fallback);
+  return fallback;
+}
+
+/**
+ * Workaround for protodef/mineflayer bug during Velocity server switches
+ * (`play -> configuration` via `start_configuration`):
+ * mineflayer's physics/anti-afk loops keep calling `bot._client.write('position', ...)`
+ * etc. while `client.state === 'configuration'`. protodef silently encodes any
+ * unknown packet name as a single `0x00` byte (malformed `settings` packet),
+ * causing Velocity's ClientConfigSessionHandler to disconnect the bot with
+ * "An internal error occurred in your connection."
+ */
+function guardProtocolStateWrites(bot) {
+  const client = bot && bot._client;
+  if (!client || typeof client.write !== "function") return;
+  const origWrite = client.write.bind(client);
+  let lastWarnAt = 0;
+
+  client.write = function (name, params) {
+    const state = client.protocolState || client.state;
+    const allowed = getAllowedPacketsForState(client.version, state);
+    if (allowed && !allowed.has(name)) {
+      const now = Date.now();
+      if (now - lastWarnAt > 5000) {
+        lastWarnAt = now;
+        addLog(
+          `[Net] Blocked invalid packet "${name}" during "${state}" state`,
+        );
+      }
+      return;
+    }
+    return origWrite(name, params);
+  };
+}
+
 function sanitizeInvalidSkinTextures(bot) {
   const client = bot && bot._client;
   if (!client || typeof client.emit !== "function") return;
@@ -1248,6 +1328,10 @@ function createBot() {
       checkTimeoutInterval: 600000,
     });
 
+    // Prevent invalid play packets (e.g. position/player_input) from being
+    // serialized as corrupt 0x00 bytes during Velocity `configuration` phase.
+    guardProtocolStateWrites(bot);
+
     // Workaround for mineflayer 4.35.0 crash when a server sends non-JSON
     // base64 skin texture properties in `player_info` (entities.js:956).
     sanitizeInvalidSkinTextures(bot);
@@ -1276,6 +1360,19 @@ function createBot() {
 
     // FIX: guard against spawn firing twice (can happen on some servers)
     let spawnHandled = false;
+
+    // Pause module actions during Velocity `play -> configuration` server switches
+    // and resume cleanly when returning to `play`.
+    bot._client.on("state", (newState, oldState) => {
+      if (newState === "configuration" && oldState === "play") {
+        botState.connected = false;
+        addLog("[Bot] Server switching (play -> configuration), pausing actions...");
+      } else if (newState === "play" && oldState === "configuration" && spawnHandled) {
+        botState.connected = true;
+        botState.lastActivity = Date.now();
+        addLog("[Bot] Re-entered play state, resuming actions.");
+      }
+    });
 
     bot.once("spawn", () => {
       if (spawnHandled) return;
