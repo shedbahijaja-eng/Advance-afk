@@ -1233,33 +1233,105 @@ function getAllowedPacketsForState(version, state) {
   return fallback;
 }
 
+const MOVE_PACKET_NAMES = new Set([
+  "position",
+  "position_look",
+  "look",
+  "flying",
+  "player_input",
+]);
+
+function hasInvalidMoveValues(name, params) {
+  if (!params || typeof params !== "object") return false;
+  if (name === "position" || name === "position_look") {
+    if (
+      !Number.isFinite(params.x) ||
+      !Number.isFinite(params.y) ||
+      !Number.isFinite(params.z)
+    ) {
+      return true;
+    }
+  }
+  if (name === "look" || name === "position_look") {
+    if (!Number.isFinite(params.yaw) || !Number.isFinite(params.pitch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Workaround for protodef/mineflayer bug during Velocity server switches
- * (`play -> configuration` via `start_configuration`):
- * mineflayer's physics/anti-afk loops keep calling `bot._client.write('position', ...)`
- * etc. while `client.state === 'configuration'`. protodef silently encodes any
- * unknown packet name as a single `0x00` byte (malformed `settings` packet),
- * causing Velocity's ClientConfigSessionHandler to disconnect the bot with
- * "An internal error occurred in your connection."
+ * Workaround for protodef/mineflayer bugs during Velocity server switches
+ * (`play -> configuration -> play` via `start_configuration`):
+ * 1. mineflayer's physics/anti-afk loops keep calling `bot._client.write('position', ...)`
+ *    etc. while `client.state === 'configuration'`. protodef silently encodes any
+ *    unknown packet name as a single `0x00` byte (malformed `settings` packet),
+ *    causing Velocity's ClientConfigSessionHandler to disconnect the bot.
+ * 2. On re-entering `play` state (or `login`/`respawn`), mineflayer sends stale
+ *    movement packets BEFORE receiving the server's initial `position` packet,
+ *    which triggers "moved too quickly!" / "Invalid move player packet received".
+ * 3. Any NaN/Infinity coordinate or rotation value is also dropped before sending.
  */
 function guardProtocolStateWrites(bot) {
   const client = bot && bot._client;
   if (!client || typeof client.write !== "function") return;
   const origWrite = client.write.bind(client);
   let lastWarnAt = 0;
+  let awaitingServerPosition = true;
+
+  const addFirst = (ev, fn) => {
+    if (typeof client.prependListener === "function") {
+      client.prependListener(ev, fn);
+    } else if (typeof client.on === "function") {
+      client.on(ev, fn);
+    }
+  };
+
+  addFirst("state", (newState) => {
+    if (newState === "configuration" || newState === "login") {
+      awaitingServerPosition = true;
+    }
+  });
+  addFirst("login", () => {
+    awaitingServerPosition = true;
+  });
+  addFirst("respawn", () => {
+    awaitingServerPosition = true;
+  });
+  // Must run BEFORE mineflayer's physics.js `position` handler so its
+  // immediate `teleport_confirm` + `position_look` response is allowed through.
+  addFirst("position", () => {
+    awaitingServerPosition = false;
+  });
+
+  const warnThrottled = (msg) => {
+    const now = Date.now();
+    if (now - lastWarnAt > 5000) {
+      lastWarnAt = now;
+      addLog(msg);
+    }
+  };
 
   client.write = function (name, params) {
     const state = client.protocolState || client.state;
     const allowed = getAllowedPacketsForState(client.version, state);
     if (allowed && !allowed.has(name)) {
-      const now = Date.now();
-      if (now - lastWarnAt > 5000) {
-        lastWarnAt = now;
-        addLog(
-          `[Net] Blocked invalid packet "${name}" during "${state}" state`,
-        );
-      }
+      warnThrottled(
+        `[Net] Blocked invalid packet "${name}" during "${state}" state`,
+      );
       return;
+    }
+    if (state === "play" && MOVE_PACKET_NAMES.has(name)) {
+      if (awaitingServerPosition) {
+        warnThrottled(
+          `[Net] Blocked premature "${name}" before server position sync`,
+        );
+        return;
+      }
+      if (hasInvalidMoveValues(name, params)) {
+        warnThrottled(`[Net] Blocked "${name}" with NaN/Infinity values`);
+        return;
+      }
     }
     return origWrite(name, params);
   };
