@@ -61,9 +61,7 @@ function extractText(node) {
     // NBT typed wrapper: { type, value }
     if ("type" in node && "value" in node && typeof node.type === "string") {
       if (node.type === "list") {
-        const items =
-          node.value && Array.isArray(node.value.value) ? node.value.value : [];
-        return items.map(extractText).join("");
+        return getListItems(node).map(extractText).join("");
       }
       if (node.type === "compound") {
         return extractText(node.value);
@@ -123,9 +121,7 @@ function nbtToPlain(tag) {
       return out;
     }
     case "list": {
-      const items =
-        tag.value && Array.isArray(tag.value.value) ? tag.value.value : [];
-      return items.map(nbtToPlain);
+      return getListItems(tag).map(nbtToPlain);
     }
     default:
       return tag.value;
@@ -143,7 +139,24 @@ function getCompoundMap(tag) {
 function getListItems(tag) {
   if (!tag || typeof tag !== "object") return [];
   if (tag.type === "list" && tag.value && Array.isArray(tag.value.value)) {
-    return tag.value.value;
+    const elemType = tag.value.type;
+    return tag.value.value.map((item) => {
+      // prismarine-nbt stores list elements UNWRAPPED (e.g. compound list items
+      // are raw maps `{ key: { type, value } }`, not `{ type: "compound", value: ... }`).
+      if (
+        elemType &&
+        elemType !== "end" &&
+        !(
+          item &&
+          typeof item === "object" &&
+          item.type === elemType &&
+          "value" in item
+        )
+      ) {
+        return { type: elemType, value: item };
+      }
+      return item;
+    });
   }
   return [];
 }
@@ -343,7 +356,10 @@ function buildInputValues(inputs, credentials) {
       let chosen = "";
       if (input.options.length > 0) {
         const initOpt = input.options.find(
-          (o) => o && typeof o === "object" && o.initial === true,
+          (o) =>
+            o &&
+            typeof o === "object" &&
+            (o.initial === true || o.initial === 1),
         );
         const firstOpt = initOpt || input.options[0];
         if (typeof firstOpt === "string") chosen = firstOpt;
@@ -518,8 +534,9 @@ function setupDialogAuth(bot, config, addLog) {
       }
 
       if (!isAuthDialog(dialog)) {
+        const btnLabels = dialog.buttons.map((b) => b.label).join(", ");
         log(
-          `[Auth] Received non-auth dialog "${dialog.title || "(untitled)"}" — ignoring.`,
+          `[Auth] Received non-auth dialog "${dialog.title || "(untitled)"}" (type: ${dialog.type || "unknown"}, inputs: ${dialog.inputs.length}, buttons: [${btnLabels}]) — ignoring.`,
         );
         return;
       }
