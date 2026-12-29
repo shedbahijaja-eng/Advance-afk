@@ -27,6 +27,226 @@ const AUTH_CONTEXT_RE =
 const REGISTER_CONTEXT_RE =
   /\b(register|sign\s*up|create\s*(an?\s*)?(account|password)|new\s*password|not\s*registered|confirm\s*password|repeat\s*password|re-?enter\s*password)\b/i;
 
+const NBT_TAG_ID = {
+  end: 0,
+  byte: 1,
+  short: 2,
+  int: 3,
+  long: 4,
+  float: 5,
+  double: 6,
+  byteArray: 7,
+  string: 8,
+  list: 9,
+  compound: 10,
+  intArray: 11,
+  longArray: 12,
+};
+
+function encodeVarInt(value) {
+  let n = value >>> 0;
+  const bytes = [];
+  do {
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n !== 0) b |= 0x80;
+    bytes.push(b);
+  } while (n !== 0);
+  return Buffer.from(bytes);
+}
+
+function encodeU16BE(n) {
+  const b = Buffer.alloc(2);
+  b.writeUInt16BE(n, 0);
+  return b;
+}
+
+function encodeI32BE(n) {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(n | 0, 0);
+  return b;
+}
+
+function encodeI64BE(val) {
+  const b = Buffer.alloc(8);
+  if (typeof val === "bigint") {
+    b.writeBigInt64BE(val, 0);
+  } else if (Array.isArray(val) && val.length === 2) {
+    // prismarine-nbt 2.x represents TAG_Long as [highSigned32, lowSigned32]
+    b.writeInt32BE(val[0] | 0, 0);
+    b.writeInt32BE(val[1] | 0, 4);
+  } else {
+    b.writeBigInt64BE(BigInt(Math.trunc(Number(val) || 0)), 0);
+  }
+  return b;
+}
+
+function serializeNbtPayload(type, value) {
+  switch (type) {
+    case "end":
+      return Buffer.alloc(0);
+    case "byte": {
+      const b = Buffer.alloc(1);
+      b.writeInt8(value | 0, 0);
+      return b;
+    }
+    case "short": {
+      const b = Buffer.alloc(2);
+      b.writeInt16BE(value | 0, 0);
+      return b;
+    }
+    case "int":
+      return encodeI32BE(value);
+    case "long":
+      return encodeI64BE(value);
+    case "float": {
+      const b = Buffer.alloc(4);
+      b.writeFloatBE(Number(value) || 0, 0);
+      return b;
+    }
+    case "double": {
+      const b = Buffer.alloc(8);
+      b.writeDoubleBE(Number(value) || 0, 0);
+      return b;
+    }
+    case "byteArray": {
+      const arr = Buffer.isBuffer(value)
+        ? value
+        : Buffer.from(Array.isArray(value) ? value : []);
+      return Buffer.concat([encodeI32BE(arr.length), arr]);
+    }
+    case "string": {
+      const strBuf = Buffer.from(String(value ?? ""), "utf8");
+      return Buffer.concat([encodeU16BE(strBuf.length), strBuf]);
+    }
+    case "list": {
+      const elemType = (value && value.type) || "end";
+      const elemId = NBT_TAG_ID[elemType] ?? 0;
+      const items = value && Array.isArray(value.value) ? value.value : [];
+      const parts = [Buffer.from([elemId]), encodeI32BE(items.length)];
+      for (const item of items) {
+        const rawVal =
+          item &&
+          typeof item === "object" &&
+          item.type === elemType &&
+          "value" in item
+            ? item.value
+            : item;
+        parts.push(serializeNbtPayload(elemType, rawVal));
+      }
+      return Buffer.concat(parts);
+    }
+    case "compound": {
+      const parts = [];
+      if (value && typeof value === "object") {
+        for (const [k, entry] of Object.entries(value)) {
+          if (!entry || typeof entry !== "object" || !entry.type) continue;
+          const tagId = NBT_TAG_ID[entry.type];
+          if (tagId == null || tagId === 0) continue;
+          const keyBuf = Buffer.from(k, "utf8");
+          parts.push(
+            Buffer.from([tagId]),
+            encodeU16BE(keyBuf.length),
+            keyBuf,
+            serializeNbtPayload(entry.type, entry.value),
+          );
+        }
+      }
+      parts.push(Buffer.from([0x00])); // TAG_End
+      return Buffer.concat(parts);
+    }
+    case "intArray": {
+      const items = Array.isArray(value) ? value : [];
+      const parts = [encodeI32BE(items.length)];
+      for (const item of items) parts.push(encodeI32BE(item));
+      return Buffer.concat(parts);
+    }
+    case "longArray": {
+      const items = Array.isArray(value) ? value : [];
+      const parts = [encodeI32BE(items.length)];
+      for (const item of items) parts.push(encodeI64BE(item));
+      return Buffer.concat(parts);
+    }
+    default:
+      throw new Error(`Unsupported NBT tag type: ${type}`);
+  }
+}
+
+/**
+ * Serialize a root NBT tag using Java 1.20.2+ network (anonymous) format:
+ * [u8 tagType][payload] — NO root name prefix.
+ */
+function serializeAnonymousNbt(tag) {
+  if (!tag || typeof tag !== "object" || !tag.type || tag.type === "end") {
+    return Buffer.from([0x00]);
+  }
+  const tagId = NBT_TAG_ID[tag.type];
+  if (tagId == null) {
+    throw new Error(`Unsupported root NBT tag type: ${tag.type}`);
+  }
+  return Buffer.concat([
+    Buffer.from([tagId]),
+    serializeNbtPayload(tag.type, tag.value),
+  ]);
+}
+
+function getCustomClickPacketId(client) {
+  const state = client.protocolState || client.state || "configuration";
+  // Attempt exact lookup from minecraft-data for the active protocol version.
+  try {
+    if (client.version) {
+      const mcData = require("minecraft-data")(client.version);
+      const mappings =
+        mcData?.protocol?.[state]?.toServer?.types?.packet?.[1]?.[0]?.type?.[1]
+          ?.mappings;
+      if (mappings) {
+        const found = Object.entries(mappings).find(
+          ([, name]) => name === "custom_click_action",
+        );
+        if (found) return Number(found[0]);
+      }
+    }
+  } catch (_) {
+    // fallback below
+  }
+  // Verified across Minecraft 1.21.6 - 1.21.11
+  return state === "play" ? 0x41 : 0x08;
+}
+
+/**
+ * Workaround for upstream PrismarineJS/minecraft-data bug (#1196, #1222, #1230):
+ * minecraft-data defines `custom_click_action.nbt` as `option(anonymousNbt)`,
+ * which omits the required VarInt length prefix and writes a boolean byte instead.
+ *
+ * Official Mojang 1.21.6-1.21.11 wire format (ServerboundCustomClickActionPacket):
+ *   [VarInt packetId]
+ *   [VarInt idLen][UTF-8 id]
+ *   [VarInt payloadLen][anonymousNbt OR 0x00 (TAG_End) when absent]
+ */
+function writeCustomClickAction(client, id, nbtTag) {
+  const idBuf = Buffer.from(id, "utf8");
+  const payloadBuf =
+    nbtTag != null ? serializeAnonymousNbt(nbtTag) : Buffer.from([0x00]);
+  const packetId = getCustomClickPacketId(client);
+
+  const rawPacket = Buffer.concat([
+    encodeVarInt(packetId),
+    encodeVarInt(idBuf.length),
+    idBuf,
+    encodeVarInt(payloadBuf.length),
+    payloadBuf,
+  ]);
+
+  if (typeof client.writeRaw === "function") {
+    client.writeRaw(rawPacket);
+    return rawPacket.length;
+  }
+
+  // Fallback for mocked/non-standard clients without writeRaw
+  client.write("custom_click_action", { id, nbt: nbtTag ?? undefined });
+  return rawPacket.length;
+}
+
 function normalizeId(value) {
   if (typeof value !== "string") return "";
   return value.trim().toLowerCase().replace(/^minecraft:/, "");
@@ -515,6 +735,16 @@ function setupDialogAuth(bot, config, addLog) {
     log("[Auth] Server cleared active dialog.");
   });
 
+  client.on("disconnect", (packet) => {
+    const reason =
+      packet && packet.reason != null
+        ? extractText(packet.reason) || JSON.stringify(packet.reason)
+        : "unknown";
+    if (client.state === "configuration") {
+      log(`[Auth] Disconnected during configuration: ${reason}`);
+    }
+  });
+
   client.on("show_dialog", (packet) => {
     try {
       const rawDialog = resolveDialogNbt(
@@ -594,15 +824,12 @@ function setupDialogAuth(bot, config, addLog) {
               button.rawAction,
               nbtFields,
             );
-            client.write("custom_click_action", {
-              id: actionId,
-              nbt: payload,
-            });
+            const byteLen = writeCustomClickAction(client, actionId, payload);
             state.handled = true;
             state.attempts++;
             state.lastSubmitAt = Date.now();
             log(
-              `[Auth] Submitted ${mode} dialog via custom_click_action (id: ${actionId}, fields: [${Object.keys(nbtFields).join(", ")}]).`,
+              `[Auth] Submitted ${mode} dialog via custom_click_action (id: ${actionId}, fields: [${Object.keys(nbtFields).join(", ")}], bytes: ${byteLen}).`,
             );
           } else if (actionType === "custom") {
             if (!actionId) {
@@ -612,16 +839,17 @@ function setupDialogAuth(bot, config, addLog) {
             const staticPayload =
               actionMap && actionMap.payload != null
                 ? cloneTag(actionMap.payload)
-                : undefined;
-            client.write("custom_click_action", {
-              id: actionId,
-              nbt: staticPayload,
-            });
+                : null;
+            const byteLen = writeCustomClickAction(
+              client,
+              actionId,
+              staticPayload,
+            );
             state.handled = true;
             state.attempts++;
             state.lastSubmitAt = Date.now();
             log(
-              `[Auth] Submitted ${mode} dialog via custom_click_action (id: ${actionId}).`,
+              `[Auth] Submitted ${mode} dialog via custom_click_action (id: ${actionId}, bytes: ${byteLen}).`,
             );
           } else if (actionType === "dynamic/run_command") {
             const template = actionMap ? extractText(actionMap.template) : "";
@@ -692,4 +920,6 @@ module.exports = {
   buildDynamicCustomPayload,
   applyCommandTemplate,
   resolveDialogNbt,
+  serializeAnonymousNbt,
+  writeCustomClickAction,
 };
