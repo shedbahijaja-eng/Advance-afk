@@ -677,7 +677,7 @@ function setupDialogAuth(bot, config, addLog) {
       ? authCfg["max-dialog-attempts"]
       : 2;
   const submitDelayMs =
-    typeof authCfg["dialog-delay"] === "number" ? authCfg["dialog-delay"] : 500;
+    typeof authCfg["dialog-delay"] === "number" ? authCfg["dialog-delay"] : 0;
   const retryCooldownMs = 1500;
 
   const dialogRegistry = new Map();
@@ -733,6 +733,11 @@ function setupDialogAuth(bot, config, addLog) {
   client.on("clear_dialog", () => {
     clearPending();
     log("[Auth] Server cleared active dialog.");
+  });
+
+  client.on("state", () => {
+    // Cancel any pending submission tied to the previous protocol state
+    clearPending();
   });
 
   client.on("disconnect", (packet) => {
@@ -810,9 +815,20 @@ function setupDialogAuth(bot, config, addLog) {
         `[Auth] Detected ${mode} dialog "${dialog.title || "(untitled)"}" (state: ${client.state || "unknown"}, button: "${button.label}", action: ${actionType || "none"}).`,
       );
 
-      pendingTimer = setTimeout(() => {
+      const expectedState = client.protocolState || client.state || "configuration";
+      const submitNow = () => {
         pendingTimer = null;
         if (client.ended) return;
+        const currentState = client.protocolState || client.state || expectedState;
+        if (
+          (actionType === "dynamic/custom" || actionType === "custom") &&
+          currentState !== expectedState
+        ) {
+          log(
+            `[Auth] Skipped stale dialog submission (state changed ${expectedState} -> ${currentState}).`,
+          );
+          return;
+        }
 
         try {
           if (actionType === "dynamic/custom") {
@@ -890,7 +906,13 @@ function setupDialogAuth(bot, config, addLog) {
         } catch (err) {
           log(`[Auth] Error submitting dialog: ${err.message}`);
         }
-      }, submitDelayMs);
+      };
+
+      if (submitDelayMs <= 0) {
+        submitNow();
+      } else {
+        pendingTimer = setTimeout(submitNow, submitDelayMs);
+      }
     } catch (err) {
       log(`[Auth] Error handling show_dialog packet: ${err.message}`);
     }

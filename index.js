@@ -1185,6 +1185,30 @@ function getReconnectDelay() {
   return delay + jitter;
 }
 
+function sanitizeInvalidSkinTextures(bot) {
+  const client = bot && bot._client;
+  if (!client || typeof client.emit !== "function") return;
+  const origEmit = client.emit.bind(client);
+  client.emit = function (eventName, ...args) {
+    if (eventName === "player_info" && args[0] && args[0].action && args[0].action.add_player && Array.isArray(args[0].data)) {
+      for (const item of args[0].data) {
+        const props = item && item.player && item.player.properties;
+        if (!Array.isArray(props)) continue;
+        item.player.properties = props.filter((p) => {
+          if (!p || p.name !== "textures" || !p.value) return true;
+          try {
+            JSON.parse(Buffer.from(p.value, "base64").toString("utf8"));
+            return true;
+          } catch (_) {
+            return false;
+          }
+        });
+      }
+    }
+    return origEmit(eventName, ...args);
+  };
+}
+
 function createBot() {
   if (isReconnecting) {
     addLog("[Bot] Already reconnecting, skipping...");
@@ -1223,6 +1247,10 @@ function createBot() {
       hideErrors: false,
       checkTimeoutInterval: 600000,
     });
+
+    // Workaround for mineflayer 4.35.0 crash when a server sends non-JSON
+    // base64 skin texture properties in `player_info` (entities.js:956).
+    sanitizeInvalidSkinTextures(bot);
 
     // Attach 1.21.6+ Dialog UI auto-login BEFORE spawn so configuration-phase
     // login dialogs (e.g. "Verification Required") are handled automatically.
@@ -1992,6 +2020,9 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
 process.on("uncaughtException", (err) => {
   const msg = err.message || "Unknown";
   addLog(`[FATAL] Uncaught Exception: ${msg}`);
+  if (err && err.stack) {
+    addLog(`[FATAL] Stack: ${err.stack.split("\n").slice(1, 5).map((s) => s.trim()).join(" | ")}`);
+  }
   botState.errors.push({ type: "uncaught", message: msg, time: Date.now() });
 
   // Cap errors array to prevent memory leak over long uptimes
