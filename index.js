@@ -1241,6 +1241,13 @@ const MOVE_PACKET_NAMES = new Set([
   "player_input",
 ]);
 
+const TICK_END_TRIGGER_PACKETS = new Set([
+  "position",
+  "position_look",
+  "look",
+  "flying",
+]);
+
 function hasInvalidMoveValues(name, params) {
   if (!params || typeof params !== "object") return false;
   if (name === "position" || name === "position_look") {
@@ -1333,7 +1340,19 @@ function guardProtocolStateWrites(bot) {
         return;
       }
     }
-    return origWrite(name, params);
+    const result = origWrite(name, params);
+    // Minecraft 1.21.2+ (incl. 1.21.11 / 26.x Purpur/Paper) requires `tick_end`
+    // between movement packets ("at most 1 move packet per client tick"), or it
+    // kicks with `Invalid move player packet received`.
+    if (
+      state === "play" &&
+      TICK_END_TRIGGER_PACKETS.has(name) &&
+      allowed &&
+      allowed.has("tick_end")
+    ) {
+      origWrite("tick_end", {});
+    }
+    return result;
   };
 }
 
