@@ -297,6 +297,14 @@ app.get('/', (req, res) => {
           }
           .btn-secondary:hover { background: #21262d; color: #c9d1d9; }
 
+          .server-form { display: grid; gap: 10px; margin-bottom: 18px; }
+          .server-form label { display: grid; gap: 4px; font-size: 12px; color: #8b949e; }
+          .server-form input {
+            width: 100%; min-height: 42px; padding: 8px 12px; border-radius: 8px;
+            border: 1px solid #30363d; background: #161b22; color: #e6edf3;
+            font-size: 14px; font-family: inherit;
+          }
+
           footer { margin-top: 18px; text-align: center; }
           footer p { font-size: 12px; color: #484f58; margin: 0; }
         </style>
@@ -327,9 +335,18 @@ app.get('/', (req, res) => {
             </div>
             <div class="stat-card">
               <dt>Server</dt>
-              <dd>${escapeHTMLServer(config.server.ip)}:${escapeHTMLServer(config.server.port)}</dd>
+              <dd id="server-text">${escapeHTMLServer(config.server.ip)}:${escapeHTMLServer(config.server.port)}</dd>
             </div>
           </section>
+
+          <div class="section-title">Server</div>
+          <form id="server-form" class="server-form" onsubmit="saveServer(event)">
+            <label>IP / address<input name="ip" required value="${escapeHTMLServer(config.server.ip)}"></label>
+            <label>Port<input name="port" type="number" min="1" max="65535" required value="${escapeHTMLServer(config.server.port)}"></label>
+            <label>Version<input name="version" placeholder="auto" value="${escapeHTMLServer(config.server.version)}"></label>
+            <label>Bot password<input name="password" type="password" required autocomplete="current-password"></label>
+            <button type="submit" class="btn-primary btn-start">Save and reconnect</button>
+          </form>
 
           <div class="section-title">Accounts (<span id="accounts-summary">0 / 0 online</span>)</div>
           <section id="bots-list" class="bots-list" aria-label="Bot accounts"></section>
@@ -449,6 +466,29 @@ app.get('/', (req, res) => {
               var r = await fetch('/bots/' + id + '/' + action, { method: 'POST' });
               var data = await r.json();
               showToast(data.msg || (action === 'start' ? 'Bot started!' : 'Bot stopped!'), data.success);
+            } catch (e) {
+              showToast('Request failed.', false);
+            }
+            update();
+          }
+
+          async function saveServer(event) {
+            event.preventDefault();
+            var form = event.target;
+            var body = {};
+            ['ip', 'port', 'version', 'password'].forEach(function(k) { body[k] = form.elements[k].value; });
+            try {
+              var r = await fetch('/server', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+              });
+              var data = await r.json();
+              showToast(data.msg, data.success);
+              if (data.success) {
+                form.elements.password.value = '';
+                document.getElementById('server-text').textContent = data.server;
+              }
             } catch (e) {
               showToast('Request failed.', false);
             }
@@ -1860,6 +1900,45 @@ app.post("/bots/:id/toggle", (req, res) => {
   saveSettingsEnabledState();
   addLog(`[Control] Turned ON #${mgr.id} (${mgr.username})`);
   return res.json({ success: true, msg: `${mgr.username} turned ON!`, bot: mgr.getSummary() });
+});
+
+// Change the Minecraft server from the dashboard. The bot password is required:
+// bots send it to whatever server they join, so visitors must not be able to redirect them.
+let serverPasswordFailures = [];
+app.post("/server", (req, res) => {
+  const fail = (status, msg) => res.status(status).json({ success: false, msg });
+  const body = req.body || {};
+  const now = Date.now();
+  serverPasswordFailures = serverPasswordFailures.filter((t) => now - t < 60000);
+  if (serverPasswordFailures.length >= 5) return fail(429, "Too many wrong passwords. Wait a minute.");
+  const expected = config.utils?.["auto-auth"]?.password;
+  if (!expected || body.password !== expected) {
+    serverPasswordFailures.push(now);
+    return fail(403, "Wrong bot password.");
+  }
+
+  const ip = String(body.ip ?? "").trim();
+  const port = Number(body.port);
+  const version = String(body.version ?? "").trim();
+  if (!/^[a-zA-Z0-9.-]{1,253}$/.test(ip)) return fail(400, "Enter the address without the port.");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return fail(400, "Port must be 1 to 65535.");
+  if (version && !mineflayer.testedVersions.includes(version)) {
+    return fail(400, `Unsupported version. Newest supported: ${mineflayer.latestSupportedVersion}`);
+  }
+
+  Object.assign(config.server, { ip, port, version });
+  const staggerMs = config["multi-bot"]?.["stagger-delay"] ?? 6000;
+  let restarted = 0;
+  botManagers.forEach((mgr) => {
+    Object.assign(mgr.botConfig.server, { ip, port, version });
+    if (mgr.running) {
+      mgr.stop();
+      mgr.start(restarted++ * staggerMs);
+    }
+  });
+  saveSettingsEnabledState();
+  addLog(`[Control] Server changed to ${ip}:${port} (${version || "auto"})`);
+  res.json({ success: true, msg: "Server saved. Bots are reconnecting.", server: `${ip}:${port}` });
 });
 
 app.post("/start", (req, res) => {
