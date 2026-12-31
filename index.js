@@ -230,6 +230,28 @@ app.get('/', (req, res) => {
             text-overflow: ellipsis;
           }
 
+          .btn-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-shrink: 0;
+          }
+          .inv-link {
+            min-height: 38px;
+            padding: 6px 11px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            font-weight: 600;
+            text-decoration: none;
+            background: #21262d;
+            border: 1px solid #30363d;
+            color: #58a6ff;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.15s, color 0.15s;
+          }
+          .inv-link:hover { background: #30363d; color: #79c0ff; }
           .toggle-btn {
             min-width: 76px;
             min-height: 38px;
@@ -250,6 +272,7 @@ app.get('/', (req, res) => {
           .controls { margin-top: 8px; }
           .btn-grid { display: grid; gap: 10px; margin-bottom: 10px; }
           .btn-grid-2 { grid-template-columns: 1fr 1fr; }
+          .btn-grid-3 { grid-template-columns: 1fr 1fr 1fr; }
 
           .btn-primary {
             min-height: 46px; border-radius: 10px;
@@ -316,9 +339,10 @@ app.get('/', (req, res) => {
               <button class="btn-primary btn-start" onclick="startAllBots()">Start All</button>
               <button class="btn-primary btn-stop" onclick="stopAllBots()">Stop All</button>
             </div>
-            <div class="btn-grid btn-grid-2">
-              <a href="/tutorial" class="btn-secondary">Setup guide</a>
+            <div class="btn-grid btn-grid-3">
+              <a href="/inventory" class="btn-secondary">Inventory</a>
               <a href="/logs" class="btn-secondary">View logs</a>
+              <a href="/tutorial" class="btn-secondary">Setup guide</a>
             </div>
           </section>
 
@@ -379,7 +403,10 @@ app.get('/', (req, res) => {
                   '</div>' +
                   '<div class="bot-meta">' + esc(meta) + '</div>' +
                 '</div>' +
-                '<button class="' + btnClass + '" onclick="toggleBot(' + b.id + ', \\'' + action + '\\', this)">' + btnLabel + '</button>' +
+                '<div class="btn-actions">' +
+                  '<a class="inv-link" href="/inventory?bot=' + b.id + '">Inv</a>' +
+                  '<button class="' + btnClass + '" onclick="toggleBot(' + b.id + ', \\'' + action + '\\', this)">' + btnLabel + '</button>' +
+                '</div>' +
               '</div>';
             }).join('');
           }
@@ -1012,6 +1039,7 @@ app.get("/logs", (req, res) => {
             var COMMANDS = [
               { name: '/help',   desc: 'Show all available commands' },
               { name: '/pos',    desc: "Show bot's current coordinates" },
+              { name: '/inv',    desc: "List bot's inventory items" },
               { name: '/status', desc: 'Show connection status & uptime' },
               { name: '/list',   desc: 'List players on the server' },
               { name: '/say',    desc: 'Send a chat message in-game' },
@@ -1188,6 +1216,613 @@ app.get("/bots", (req, res) => {
   res.json({ bots: botManagers.map((m) => m.getSummary()) });
 });
 
+function serializeItem(item, slot) {
+  if (!item) return null;
+  let enchants = [];
+  try {
+    if (Array.isArray(item.enchants)) {
+      enchants = item.enchants.map((e) => ({
+        name: String(e.name || ""),
+        lvl: Number(e.lvl || 1),
+      }));
+    }
+  } catch (_) {}
+  const maxDurability =
+    typeof item.maxDurability === "number" ? item.maxDurability : null;
+  const durabilityUsed =
+    typeof item.durabilityUsed === "number" ? item.durabilityUsed : 0;
+  return {
+    slot,
+    name: String(item.name || ""),
+    displayName: String(item.displayName || item.name || ""),
+    customName: item.customName ? String(item.customName) : null,
+    count: Number(item.count || 1),
+    stackSize: Number(item.stackSize || 64),
+    foodPoints: typeof item.foodPoints === "number" ? item.foodPoints : 0,
+    maxDurability,
+    durabilityUsed,
+    enchants,
+  };
+}
+
+function getBotInventorySnapshot(mgr) {
+  const b = mgr && mgr.bot;
+  const online = Boolean(mgr && mgr.running && mgr.state.connected && b && b.inventory);
+  if (!online) {
+    return {
+      success: true,
+      id: mgr.id,
+      username: mgr.username,
+      online: false,
+      status: mgr.getSummary().status,
+      msg: `${mgr.username} is not spawned/online.`,
+    };
+  }
+  const slots = [];
+  for (let i = 0; i <= 45; i++) {
+    slots.push(serializeItem(b.inventory.slots[i], i));
+  }
+  return {
+    success: true,
+    id: mgr.id,
+    username: mgr.username,
+    online: true,
+    status: "connected",
+    quickBarSlot: typeof b.quickBarSlot === "number" ? b.quickBarSlot : 0,
+    health: typeof b.health === "number" ? b.health : null,
+    food: typeof b.food === "number" ? b.food : null,
+    saturation: typeof b.foodSaturation === "number" ? b.foodSaturation : null,
+    level: b.experience && typeof b.experience.level === "number" ? b.experience.level : 0,
+    progress: b.experience && typeof b.experience.progress === "number" ? b.experience.progress : 0,
+    heldItem: serializeItem(b.heldItem, 36 + (typeof b.quickBarSlot === "number" ? b.quickBarSlot : 0)),
+    slots,
+  };
+}
+
+app.get("/bots/:id/inventory", (req, res) => {
+  const mgr = findBotManager(req.params.id);
+  if (!mgr) return res.status(404).json({ success: false, msg: "Bot not found." });
+  res.json(getBotInventorySnapshot(mgr));
+});
+
+const VALID_EQUIP_DESTS = new Set(["hand", "off-hand", "head", "torso", "legs", "feet"]);
+
+app.post("/bots/:id/inventory/action", async (req, res) => {
+  const mgr = findBotManager(req.params.id);
+  if (!mgr) return res.status(404).json({ success: false, msg: "Bot not found." });
+
+  const b = mgr.bot;
+  if (!mgr.running || !mgr.state.connected || !b || !b.inventory) {
+    return res.json({ success: false, msg: `${mgr.username} is not online.` });
+  }
+
+  const body = req.body || {};
+  const action = String(body.action || "").trim().toLowerCase();
+  const slot = Number.isInteger(body.slot) ? body.slot : parseInt(body.slot, 10);
+
+  try {
+    if (action === "hold") {
+      if (!Number.isInteger(slot) || slot < 0 || slot > 8) {
+        return res.json({ success: false, msg: "Hotbar slot must be 0–8." });
+      }
+      b.setQuickBarSlot(slot);
+      mgr.log(`[Inventory] Selected hotbar slot ${slot + 1}`);
+      return res.json({ success: true, msg: `Held hotbar slot ${slot + 1}.`, inventory: getBotInventorySnapshot(mgr) });
+    }
+
+    if (action === "move") {
+      const toSlot = Number.isInteger(body.toSlot) ? body.toSlot : parseInt(body.toSlot, 10);
+      if (!Number.isInteger(slot) || slot < 5 || slot > 45 || !Number.isInteger(toSlot) || toSlot < 5 || toSlot > 45) {
+        return res.json({ success: false, msg: "Slots must be between 5 and 45." });
+      }
+      if (slot === toSlot) {
+        return res.json({ success: false, msg: "Source and target slot are the same." });
+      }
+      if (!b.inventory.slots[slot]) {
+        return res.json({ success: false, msg: `Slot ${slot} is empty.` });
+      }
+      await b.moveSlotItem(slot, toSlot);
+      mgr.log(`[Inventory] Moved slot ${slot} -> ${toSlot}`);
+      return res.json({ success: true, msg: `Moved slot ${slot} → ${toSlot}.`, inventory: getBotInventorySnapshot(mgr) });
+    }
+
+    if (!Number.isInteger(slot) || slot < 5 || slot > 45) {
+      return res.json({ success: false, msg: "Invalid slot number (5–45)." });
+    }
+    const item = b.inventory.slots[slot];
+    if (!item) {
+      return res.json({ success: false, msg: `Slot ${slot} is empty.` });
+    }
+
+    if (action === "drop" || action === "dropone") {
+      if (action === "dropone") {
+        await b.toss(item.type, item.metadata, 1);
+        mgr.log(`[Inventory] Dropped 1x ${item.name} from slot ${slot}`);
+        return res.json({ success: true, msg: `Dropped 1× ${item.displayName}.`, inventory: getBotInventorySnapshot(mgr) });
+      }
+      await b.tossStack(item);
+      mgr.log(`[Inventory] Dropped stack (${item.count}x ${item.name}) from slot ${slot}`);
+      return res.json({ success: true, msg: `Dropped ${item.count}× ${item.displayName}.`, inventory: getBotInventorySnapshot(mgr) });
+    }
+
+    if (action === "equip") {
+      const dest = String(body.dest || "hand").trim().toLowerCase();
+      if (!VALID_EQUIP_DESTS.has(dest)) {
+        return res.json({ success: false, msg: "Invalid destination." });
+      }
+      await b.equip(item, dest);
+      mgr.log(`[Inventory] Equipped ${item.name} to ${dest}`);
+      return res.json({ success: true, msg: `Equipped ${item.displayName} → ${dest}.`, inventory: getBotInventorySnapshot(mgr) });
+    }
+
+    if (action === "use") {
+      await b.equip(item, "hand");
+      if (item.foodPoints > 0 || item.name === "potion" || item.name === "milk_bucket") {
+        await b.consume();
+        mgr.log(`[Inventory] Consumed ${item.name}`);
+        return res.json({ success: true, msg: `Consumed ${item.displayName}.`, inventory: getBotInventorySnapshot(mgr) });
+      }
+      b.activateItem();
+      mgr.log(`[Inventory] Used ${item.name}`);
+      return res.json({ success: true, msg: `Used ${item.displayName}.`, inventory: getBotInventorySnapshot(mgr) });
+    }
+
+    return res.json({ success: false, msg: `Unknown action: ${action}` });
+  } catch (err) {
+    mgr.log(`[Inventory] Action "${action}" error: ${err.message}`);
+    return res.json({ success: false, msg: err.message || "Inventory action failed." });
+  }
+});
+
+app.get("/inventory", (req, res) => {
+  const botOptions = botManagers
+    .map(
+      (m) =>
+        `<option value="${m.id}">#${m.id} ${escapeHTMLServer(m.username)}</option>`,
+    )
+    .join("");
+
+  res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <title>${escapeHTMLServer(config.name)} - Inventory</title>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <link rel="stylesheet" media="print" onload="this.media='all'"
+              href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+        <style>
+          *, *::before, *::after { box-sizing: border-box; }
+          body {
+            font-family: 'Inter', -apple-system, sans-serif;
+            background: #0d1117;
+            color: #e6edf3;
+            margin: 0;
+            padding: 20px 14px 48px;
+          }
+          main { width: 100%; max-width: 640px; margin: 0 auto; }
+          .top-nav {
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 10px; margin-bottom: 18px; flex-wrap: wrap;
+          }
+          .back-btn {
+            display: inline-flex; align-items: center; gap: 6px;
+            font-size: 13px; font-weight: 500; color: #8b949e;
+            text-decoration: none; background: #161b22;
+            border: 1px solid #21262d; border-radius: 8px;
+            padding: 7px 12px;
+          }
+          .back-btn:hover { background: #21262d; color: #c9d1d9; }
+          .bot-select {
+            background: #161b22; color: #e6edf3;
+            border: 1px solid #30363d; border-radius: 8px;
+            padding: 7px 12px; font-size: 13px; font-weight: 600;
+            font-family: inherit;
+          }
+          header h1 { font-size: 22px; margin: 0 0 4px; color: #f0f6fc; }
+          header p { font-size: 13px; margin: 0 0 14px; color: #8b949e; }
+          .toast {
+            display: none; padding: 10px 12px; border-radius: 8px;
+            font-size: 12.5px; margin-bottom: 12px;
+            border: 1px solid #30363d; background: #161b22;
+          }
+          .toast.show { display: block; }
+          .toast.ok   { border-color: #238636; background: #0d2218; color: #3fb950; }
+          .toast.err  { border-color: #da3633; background: #200d0d; color: #f85149; }
+          .move-banner {
+            display: none; padding: 10px 12px; border-radius: 8px;
+            font-size: 12.5px; margin-bottom: 12px;
+            border: 1px solid #1f6feb; background: #0d1d33; color: #79c0ff;
+            align-items: center; justify-content: space-between; gap: 10px;
+          }
+          .move-banner.show { display: flex; }
+          .move-cancel {
+            background: #21262d; border: 1px solid #30363d; color: #e6edf3;
+            border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+          }
+          .stats {
+            display: grid; grid-template-columns: repeat(4, 1fr);
+            gap: 8px; margin-bottom: 14px;
+          }
+          .stat {
+            background: #161b22; border: 1px solid #21262d;
+            border-radius: 10px; padding: 10px; text-align: center;
+          }
+          .stat-label { font-size: 10.5px; color: #8b949e; text-transform: uppercase; font-weight: 600; }
+          .stat-val { font-size: 15px; font-weight: 700; color: #f0f6fc; margin-top: 2px; }
+          .card {
+            background: #161b22; border: 1px solid #21262d;
+            border-radius: 12px; padding: 14px; margin-bottom: 14px;
+          }
+          .card-title {
+            font-size: 11.5px; font-weight: 700; color: #8b949e;
+            text-transform: uppercase; letter-spacing: 0.5px;
+            margin: 0 0 10px;
+          }
+          .grid-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+          .inv-grid {
+            display: grid;
+            grid-template-columns: repeat(9, minmax(50px, 1fr));
+            gap: 5px;
+            min-width: 480px;
+          }
+          .equip-grid {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 6px;
+          }
+          .slot {
+            position: relative;
+            background: #0d1117;
+            border: 1.5px solid #30363d;
+            border-radius: 8px;
+            min-height: 54px;
+            padding: 5px 4px;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            text-align: center;
+            cursor: pointer;
+            transition: border-color 0.12s, background 0.12s;
+            user-select: none;
+          }
+          .slot:hover { border-color: #58a6ff; }
+          .slot.occupied { background: #131a24; border-color: #3d4754; }
+          .slot.held { border-color: #3fb950; box-shadow: inset 0 0 0 1px #3fb950; }
+          .slot.selected { border-color: #58a6ff; background: #10243d; box-shadow: inset 0 0 0 1px #58a6ff; }
+          .slot.move-source { border-color: #d29922; background: #261e0c; }
+          .slot-tag {
+            position: absolute; top: 2px; left: 4px;
+            font-size: 8.5px; color: #6e7681; font-weight: 600;
+          }
+          .slot-count {
+            position: absolute; bottom: 2px; right: 4px;
+            font-size: 10.5px; font-weight: 700; color: #f0f6fc;
+            background: rgba(13,17,23,0.85); border-radius: 4px; padding: 0 3px;
+          }
+          .slot-name {
+            font-size: 9.5px; line-height: 1.15; color: #e6edf3;
+            word-break: break-word; overflow: hidden;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+            max-width: 100%;
+          }
+          .slot-empty { font-size: 9px; color: #484f58; }
+          .slot-dur {
+            position: absolute; bottom: 2px; left: 4px; right: 4px;
+            height: 2.5px; background: #21262d; border-radius: 2px; overflow: hidden;
+          }
+          .slot-dur-fill { height: 100%; background: #3fb950; }
+          .offline-box {
+            text-align: center; padding: 28px 16px;
+            color: #8b949e; font-size: 14px;
+          }
+          .panel {
+            background: #161b22; border: 1.5px solid #30363d;
+            border-radius: 12px; padding: 14px; margin-bottom: 14px;
+            display: none;
+          }
+          .panel.show { display: block; }
+          .panel-head {
+            display: flex; justify-content: space-between; align-items: flex-start;
+            gap: 10px; margin-bottom: 10px;
+          }
+          .panel-title { font-size: 16px; font-weight: 700; color: #f0f6fc; margin: 0; }
+          .panel-sub { font-size: 12px; color: #8b949e; margin-top: 2px; font-family: 'SF Mono', monospace; }
+          .panel-close {
+            background: #21262d; border: 1px solid #30363d; color: #8b949e;
+            border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+          }
+          .enchants { font-size: 12px; color: #d2a8ff; margin-bottom: 10px; }
+          .actions-grid {
+            display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+          }
+          .act-btn {
+            padding: 9px 10px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+            border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+            cursor: pointer; font-family: inherit;
+          }
+          .act-btn:hover { background: #30363d; }
+          .act-btn.primary { border-color: #238636; background: #0d2218; color: #3fb950; }
+          .act-btn.blue { border-color: #1f6feb; background: #0d1d33; color: #79c0ff; }
+          .act-btn.danger { border-color: #da3633; background: #200d0d; color: #f85149; }
+          .refresh-bar {
+            display: flex; justify-content: center; align-items: center; gap: 6px;
+            font-size: 12px; color: #484f58; margin-top: 10px;
+          }
+          .dot { width: 7px; height: 7px; border-radius: 50%; background: #3fb950; }
+        </style>
+      </head>
+      <body>
+        <main>
+          <div class="top-nav">
+            <a href="/" class="back-btn">&#8592; Dashboard</a>
+            <select id="bot-select" class="bot-select" aria-label="Select bot">${botOptions}</select>
+          </div>
+
+          <header>
+            <h1>Bot Inventory</h1>
+            <p id="inv-subtitle">Loading inventory…</p>
+          </header>
+
+          <div id="toast" class="toast" role="status" aria-live="polite"></div>
+          <div id="move-banner" class="move-banner">
+            <span id="move-text">Tap a destination slot to move item</span>
+            <button class="move-cancel" onclick="cancelMove()">Cancel</button>
+          </div>
+
+          <div id="panel" class="panel">
+            <div class="panel-head">
+              <div>
+                <div id="panel-title" class="panel-title">Item</div>
+                <div id="panel-sub" class="panel-sub">Slot —</div>
+              </div>
+              <button class="panel-close" onclick="closePanel()">Close</button>
+            </div>
+            <div id="panel-enchants" class="enchants"></div>
+            <div id="panel-actions" class="actions-grid"></div>
+          </div>
+
+          <div id="inv-root"></div>
+
+          <div class="refresh-bar">
+            <span class="dot"></span>
+            <span id="refresh-note">Auto-refreshing every 3 seconds</span>
+          </div>
+        </main>
+
+        <script>
+          (function() {
+            var select = document.getElementById('bot-select');
+            var params = new URLSearchParams(location.search);
+            var initialBot = params.get('bot');
+            if (initialBot) select.value = initialBot;
+
+            var lastData = null;
+            var selectedSlot = null;
+            var moveSourceSlot = null;
+            var toastTimer = null;
+
+            function esc(s) {
+              return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+              });
+            }
+
+            function showToast(msg, ok) {
+              var el = document.getElementById('toast');
+              el.textContent = msg;
+              el.className = 'toast show ' + (ok ? 'ok' : 'err');
+              clearTimeout(toastTimer);
+              toastTimer = setTimeout(function() { el.className = 'toast'; }, 3200);
+            }
+
+            window.closePanel = function() {
+              selectedSlot = null;
+              document.getElementById('panel').className = 'panel';
+              if (lastData) render(lastData);
+            };
+
+            window.cancelMove = function() {
+              moveSourceSlot = null;
+              document.getElementById('move-banner').className = 'move-banner';
+              if (lastData) render(lastData);
+            };
+
+            window.startMove = function(slot) {
+              moveSourceSlot = slot;
+              selectedSlot = null;
+              document.getElementById('panel').className = 'panel';
+              document.getElementById('move-text').textContent = 'Moving from slot ' + slot + ' — tap destination slot';
+              document.getElementById('move-banner').className = 'move-banner show';
+              if (lastData) render(lastData);
+            };
+
+            window.doAction = async function(action, slot, extra) {
+              var botId = select.value;
+              var body = Object.assign({ action: action, slot: slot }, extra || {});
+              try {
+                var r = await fetch('/bots/' + botId + '/inventory/action', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(body)
+                });
+                var data = await r.json();
+                showToast(data.msg || (data.success ? 'Done!' : 'Failed'), data.success);
+                if (data.inventory) {
+                  lastData = data.inventory;
+                  if (action === 'drop' || action === 'move') {
+                    selectedSlot = null;
+                    document.getElementById('panel').className = 'panel';
+                  }
+                  render(lastData);
+                  if (selectedSlot != null) openPanel(selectedSlot);
+                } else {
+                  loadInv();
+                }
+              } catch (e) {
+                showToast('Request failed.', false);
+              }
+            };
+
+            function slotHtml(item, slotIdx, tag, isHeld) {
+              var cls = 'slot';
+              if (item) cls += ' occupied';
+              if (isHeld) cls += ' held';
+              if (selectedSlot === slotIdx) cls += ' selected';
+              if (moveSourceSlot === slotIdx) cls += ' move-source';
+              var durHtml = '';
+              if (item && item.maxDurability && item.durabilityUsed > 0) {
+                var pct = Math.max(0, Math.min(100, Math.round(((item.maxDurability - item.durabilityUsed) / item.maxDurability) * 100)));
+                var color = pct < 25 ? '#f85149' : pct < 55 ? '#d29922' : '#3fb950';
+                durHtml = '<div class="slot-dur"><div class="slot-dur-fill" style="width:' + pct + '%;background:' + color + '"></div></div>';
+              }
+              return '<div class="' + cls + '" onclick="onSlotClick(' + slotIdx + ')" title="' + esc(item ? item.displayName + ' x' + item.count : 'Empty slot ' + slotIdx) + '">' +
+                (tag ? '<span class="slot-tag">' + esc(tag) + '</span>' : '') +
+                (item
+                  ? '<span class="slot-name">' + esc(item.customName || item.displayName) + '</span>' +
+                    (item.count > 1 ? '<span class="slot-count">' + item.count + '</span>' : '') +
+                    durHtml
+                  : '<span class="slot-empty">·</span>') +
+              '</div>';
+            }
+
+            window.onSlotClick = function(slotIdx) {
+              if (!lastData || !lastData.online) return;
+              if (moveSourceSlot != null) {
+                var src = moveSourceSlot;
+                moveSourceSlot = null;
+                document.getElementById('move-banner').className = 'move-banner';
+                if (src !== slotIdx) {
+                  window.doAction('move', src, { toSlot: slotIdx });
+                } else {
+                  render(lastData);
+                }
+                return;
+              }
+              var item = lastData.slots[slotIdx];
+              if (!item) {
+                if (slotIdx >= 36 && slotIdx <= 44) {
+                  window.doAction('hold', slotIdx - 36);
+                }
+                return;
+              }
+              selectedSlot = slotIdx;
+              render(lastData);
+              openPanel(slotIdx);
+            };
+
+            function openPanel(slotIdx) {
+              var item = lastData && lastData.slots ? lastData.slots[slotIdx] : null;
+              if (!item) {
+                document.getElementById('panel').className = 'panel';
+                return;
+              }
+              document.getElementById('panel-title').textContent = (item.customName || item.displayName) + ' ×' + item.count;
+              var sub = 'Slot ' + slotIdx + ' · ' + item.name;
+              if (item.maxDurability) {
+                sub += ' · Dur ' + Math.max(0, item.maxDurability - item.durabilityUsed) + '/' + item.maxDurability;
+              }
+              document.getElementById('panel-sub').textContent = sub;
+              var enchEl = document.getElementById('panel-enchants');
+              if (item.enchants && item.enchants.length) {
+                enchEl.textContent = item.enchants.map(function(e) { return e.name + ' ' + e.lvl; }).join(' · ');
+              } else {
+                enchEl.textContent = '';
+              }
+              var btns = [];
+              if (slotIdx >= 36 && slotIdx <= 44) {
+                btns.push('<button class="act-btn primary" onclick="doAction(\\'hold\\',' + (slotIdx - 36) + ')">Select / Hold</button>');
+              } else {
+                btns.push('<button class="act-btn primary" onclick="doAction(\\'equip\\',' + slotIdx + ',{dest:\\'hand\\'})">Equip to Hand</button>');
+              }
+              btns.push('<button class="act-btn blue" onclick="doAction(\\'equip\\',' + slotIdx + ',{dest:\\'off-hand\\'})">Equip Offhand</button>');
+              btns.push('<button class="act-btn blue" onclick="doAction(\\'use\\',' + slotIdx + ')">' + (item.foodPoints > 0 ? 'Eat / Consume' : 'Use / Activate') + '</button>');
+              btns.push('<button class="act-btn" onclick="startMove(' + slotIdx + ')">Move to Slot…</button>');
+              if (/helmet|cap|head|skull|pumpkin/.test(item.name)) {
+                btns.push('<button class="act-btn" onclick="doAction(\\'equip\\',' + slotIdx + ',{dest:\\'head\\'})">Wear Helmet</button>');
+              } else if (/chestplate|tunic|elytra/.test(item.name)) {
+                btns.push('<button class="act-btn" onclick="doAction(\\'equip\\',' + slotIdx + ',{dest:\\'torso\\'})">Wear Chestplate</button>');
+              } else if (/leggings|pants/.test(item.name)) {
+                btns.push('<button class="act-btn" onclick="doAction(\\'equip\\',' + slotIdx + ',{dest:\\'legs\\'})">Wear Leggings</button>');
+              } else if (/boots/.test(item.name)) {
+                btns.push('<button class="act-btn" onclick="doAction(\\'equip\\',' + slotIdx + ',{dest:\\'feet\\'})">Wear Boots</button>');
+              }
+              btns.push('<button class="act-btn danger" onclick="doAction(\\'dropone\\',' + slotIdx + ')">Drop 1</button>');
+              btns.push('<button class="act-btn danger" onclick="doAction(\\'drop\\',' + slotIdx + ')">Drop All (' + item.count + ')</button>');
+              document.getElementById('panel-actions').innerHTML = btns.join('');
+              document.getElementById('panel').className = 'panel show';
+            }
+
+            function render(data) {
+              var sub = document.getElementById('inv-subtitle');
+              var root = document.getElementById('inv-root');
+              if (!data.online) {
+                sub.textContent = '#' + data.id + ' ' + data.username + ' · Offline (' + data.status + ')';
+                root.innerHTML = '<div class="card offline-box">' + esc(data.msg || 'Bot is offline.') + ' Turn it ON from the Dashboard to view inventory.</div>';
+                return;
+              }
+              var totalItems = data.slots.filter(Boolean).length;
+              sub.textContent = '#' + data.id + ' ' + data.username + ' · ' + totalItems + ' filled slot(s) · Tap any item for actions';
+
+              var hp = data.health != null ? Math.round(data.health) + '/20' : '—';
+              var fd = data.food != null ? Math.round(data.food) + '/20' : '—';
+              var statsHtml = '<div class="stats">' +
+                '<div class="stat"><div class="stat-label">Health</div><div class="stat-val">' + hp + '</div></div>' +
+                '<div class="stat"><div class="stat-label">Food</div><div class="stat-val">' + fd + '</div></div>' +
+                '<div class="stat"><div class="stat-label">Level</div><div class="stat-val">' + data.level + '</div></div>' +
+                '<div class="stat"><div class="stat-label">Held</div><div class="stat-val">#' + (data.quickBarSlot + 1) + '</div></div>' +
+              '</div>';
+
+              var equipHtml = '<div class="card"><div class="card-title">Armor &amp; Offhand</div><div class="equip-grid">' +
+                slotHtml(data.slots[5], 5, 'Head', false) +
+                slotHtml(data.slots[6], 6, 'Body', false) +
+                slotHtml(data.slots[7], 7, 'Legs', false) +
+                slotHtml(data.slots[8], 8, 'Feet', false) +
+                slotHtml(data.slots[45], 45, 'Off', false) +
+              '</div></div>';
+
+              var mainCells = [];
+              for (var i = 9; i <= 35; i++) mainCells.push(slotHtml(data.slots[i], i, '', false));
+              var mainHtml = '<div class="card"><div class="card-title">Main Inventory (9–35)</div><div class="grid-scroll"><div class="inv-grid">' + mainCells.join('') + '</div></div></div>';
+
+              var hotbarCells = [];
+              for (var j = 36; j <= 44; j++) hotbarCells.push(slotHtml(data.slots[j], j, String(j - 35), (j - 36) === data.quickBarSlot));
+              var hotbarHtml = '<div class="card"><div class="card-title">Hotbar (1–9 · green = held)</div><div class="grid-scroll"><div class="inv-grid">' + hotbarCells.join('') + '</div></div></div>';
+
+              root.innerHTML = statsHtml + equipHtml + mainHtml + hotbarHtml;
+            }
+
+            async function loadInv() {
+              try {
+                var r = await fetch('/bots/' + select.value + '/inventory');
+                var data = await r.json();
+                lastData = data;
+                render(data);
+                if (selectedSlot != null && data.online) openPanel(selectedSlot);
+              } catch (e) {
+                document.getElementById('inv-subtitle').textContent = 'Failed to fetch inventory';
+              }
+            }
+
+            select.addEventListener('change', function() {
+              selectedSlot = null;
+              moveSourceSlot = null;
+              document.getElementById('panel').className = 'panel';
+              document.getElementById('move-banner').className = 'move-banner';
+              history.replaceState(null, '', '/inventory?bot=' + encodeURIComponent(select.value));
+              loadInv();
+            });
+
+            loadInv();
+            setInterval(function() {
+              if (moveSourceSlot == null) loadInv();
+            }, 3000);
+          })();
+        </script>
+      </body>
+    </html>
+  `);
+});
+
 app.post("/bots/:id/start", (req, res) => {
   const mgr = findBotManager(req.params.id);
   if (!mgr) return res.status(404).json({ success: false, msg: "Bot not found." });
@@ -1275,6 +1910,7 @@ app.post("/command", express.json(), (req, res) => {
       "Available commands:",
       "  /help          - Show this help message",
       "  /pos           - Show coordinates for selected bot(s)",
+      "  /inv           - Show inventory items for selected bot(s)",
       "  /status        - Show status for all bots",
       "  /list          - Ask server for player list",
       "  /say <message> - Send a chat message in-game",
@@ -1289,6 +1925,22 @@ app.post("/command", express.json(), (req, res) => {
     botId === "all" || botId === ""
       ? botManagers.filter((m) => m.running && m.bot)
       : [findBotManager(botId)].filter(Boolean);
+
+  if (cmd === "/inv" || cmd === "/inventory") {
+    if (targets.length === 0) {
+      return res.json({ success: false, msg: "No active bots." });
+    }
+    const lines = targets.map((m) => {
+      const snap = getBotInventorySnapshot(m);
+      if (!snap.online) return `#${m.id} ${m.username}: offline`;
+      const items = snap.slots.filter(Boolean);
+      if (items.length === 0) return `#${m.id} ${m.username}: (empty)`;
+      return `#${m.id} ${m.username}: ` + items.map((it) => `${it.displayName} x${it.count} [s${it.slot}]`).join(", ");
+    });
+    const msg = lines.join("\n");
+    addLog(`[Console] ${msg}`);
+    return res.json({ success: true, msg });
+  }
 
   if (cmd === "/pos" || cmd === "/coords") {
     if (targets.length === 0) {

@@ -18,38 +18,38 @@
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     },
     {
       "username": "Bongobultu3",
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     },
     {
       "username": "Bongobultu4",
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     },
     {
       "username": "Bongobultu5",
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     }
   ],
   "multi-bot": {
     "stagger-delay": 10000,
-    "view-distance": 5,
+    "view-distance": 2,
     "light-mode": true
   },
   "server": {
-    "ip": "51.89.173.152",
-    "port": 10242,
+    "ip": "play.bdzonemc.com",
+    "port": 25565,
     "version": "1.21.11",
     "try-creative": false
   },
@@ -84,9 +84,9 @@
     "max-reconnect-delay": 120000
   },
   "movement": {
-    "enabled": false,
+    "enabled": true,
     "circle-walk": {
-      "enabled": false,
+      "enabled": true,
       "radius": 4,
       "speed": 3000
     },
