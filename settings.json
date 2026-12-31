@@ -5,9 +5,49 @@
     "password": "",
     "type": "offline"
   },
+  "bots": [
+    {
+      "username": "Bongobultu",
+      "password": "",
+      "authPassword": "",
+      "type": "offline",
+      "enabled": true
+    },
+    {
+      "username": "Bongobultu2",
+      "password": "",
+      "authPassword": "",
+      "type": "offline",
+      "enabled": false
+    },
+    {
+      "username": "Bongobultu3",
+      "password": "",
+      "authPassword": "",
+      "type": "offline",
+      "enabled": false
+    },
+    {
+      "username": "Bongobultu4",
+      "password": "",
+      "authPassword": "",
+      "type": "offline",
+      "enabled": false
+    },
+    {
+      "username": "Bongobultu5",
+      "password": "",
+      "authPassword": "",
+      "type": "offline",
+      "enabled": false
+    }
+  ],
+  "multi-bot": {
+    "stagger-delay": 6000
+  },
   "server": {
-    "ip": "51.89.173.152",
-    "port": 10242,
+    "ip": "play.bdzonemc.com",
+    "port": 25565,
     "version": "1.21.11",
     "try-creative": false
   },

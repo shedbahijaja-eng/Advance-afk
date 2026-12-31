@@ -5,6 +5,9 @@ const { setupDialogAuth } = require("./dialogAuth");
 const mineflayer = require("mineflayer");
 const { Movements, pathfinder, goals } = require("mineflayer-pathfinder");
 const { GoalBlock } = goals;
+const fs = require("fs");
+const path = require("path");
+const SETTINGS_PATH = path.join(__dirname, "settings.json");
 const config = require("./settings.json");
 const express = require("express");
 const http = require("http");
@@ -16,16 +19,40 @@ const https = require("https");
 const app = express();
 app.use(express.json());
 const PORT = process.env.PORT || 5000;
+const processStartTime = Date.now();
 
-// Bot state tracking
-let botState = {
-  connected: false,
-  lastActivity: Date.now(),
-  reconnectAttempts: 0,
-  startTime: Date.now(),
-  errors: [],
-  wasThrottled: false,
-};
+function escapeHTMLServer(str) {
+  return String(str ?? "").replace(
+    /[&<>"']/g,
+    (m) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[m],
+  );
+}
+
+// Safely persist bot enabled/disabled toggles to settings.json
+function saveSettingsEnabledState() {
+  try {
+    if (!Array.isArray(config.bots)) return;
+    for (const mgr of botManagers) {
+      const idx = mgr.id - 1;
+      if (config.bots[idx]) {
+        config.bots[idx].enabled = Boolean(mgr.enabled);
+      }
+    }
+    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(config, null, 2) + "\n", "utf8");
+  } catch (err) {
+    addLog(`[Config] Could not persist toggle to settings.json: ${err.message}`);
+  }
+}
+
+// Multi-bot manager registry (populated below)
+let botManagers = [];
 
 // Health check endpoint for monitoring
 app.get('/', (req, res) => {
@@ -33,7 +60,7 @@ app.get('/', (req, res) => {
     <!DOCTYPE html>
     <html lang="en">
       <head>
-        <title>${config.name} Dashboard</title>
+        <title>${escapeHTMLServer(config.name)} Dashboard</title>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <link rel="stylesheet" media="print" onload="this.media='all'"
@@ -47,24 +74,23 @@ app.get('/', (req, res) => {
             color: #e6edf3;
             display: flex;
             justify-content: center;
-            align-items: center;
             min-height: 100vh;
             margin: 0;
-            padding: 24px;
+            padding: 24px 16px 40px;
           }
 
-          main { width: 100%; max-width: 400px; }
+          main { width: 100%; max-width: 520px; }
 
-          header { margin-bottom: 28px; }
+          header { margin-bottom: 20px; }
           header h1 {
-            font-size: 26px;
+            font-size: 24px;
             font-weight: 700;
             color: #f0f6fc;
             margin: 0;
             line-height: 1.2;
           }
           header p {
-            font-size: 14px;
+            font-size: 13px;
             color: #8b949e;
             margin: 6px 0 0;
             line-height: 1.5;
@@ -72,51 +98,163 @@ app.get('/', (req, res) => {
 
           .status-section {
             border-radius: 12px;
-            padding: 20px 24px;
-            margin-bottom: 16px;
+            padding: 16px 20px;
+            margin-bottom: 14px;
             display: flex;
             align-items: center;
-            gap: 16px;
+            justify-content: space-between;
+            gap: 12px;
             transition: background 0.3s, border-color 0.3s;
           }
           .status-section.online  { background: #0d2218; border: 2px solid #238636; }
+          .status-section.partial { background: #1e1a0c; border: 2px solid #9e6a03; }
           .status-section.offline { background: #200d0d; border: 2px solid #da3633; }
 
+          .status-left { display: flex; align-items: center; gap: 14px; }
           .status-icon {
-            width: 44px; height: 44px;
+            width: 40px; height: 40px;
             border-radius: 50%;
             display: flex; align-items: center; justify-content: center;
-            font-size: 20px; flex-shrink: 0;
+            font-size: 18px; flex-shrink: 0;
+            color: #fff;
             transition: background 0.3s;
           }
           .status-icon.online  { background: #238636; }
+          .status-icon.partial { background: #9e6a03; }
           .status-icon.offline { background: #da3633; }
 
-          .status-label { font-size: 18px; font-weight: 700; line-height: 1.2; transition: color 0.3s; }
+          .status-label { font-size: 17px; font-weight: 700; line-height: 1.2; }
           .status-label.online  { color: #3fb950; }
+          .status-label.partial { color: #d29922; }
           .status-label.offline { color: #f85149; }
-          .status-detail { font-size: 13px; color: #8b949e; margin-top: 3px; }
+          .status-detail { font-size: 12px; color: #8b949e; margin-top: 3px; }
 
-          dl { margin: 0; }
+          .toast {
+            display: none;
+            padding: 10px 14px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            margin-bottom: 12px;
+            background: #161b22;
+            border: 1px solid #30363d;
+            color: #e6edf3;
+          }
+          .toast.show { display: block; }
+          .toast.ok   { border-color: #238636; color: #3fb950; background: #0d2218; }
+          .toast.err  { border-color: #da3633; color: #f85149; background: #200d0d; }
+
+          .summary-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-bottom: 14px;
+          }
           .stat-card {
             background: #161b22;
             border: 1px solid #21262d;
             border-radius: 10px;
-            padding: 16px 20px;
-            margin-bottom: 10px;
+            padding: 12px 16px;
           }
-          dt { font-size: 12px; color: #8b949e; font-weight: 600; margin-bottom: 4px; }
-          dd { margin: 0; font-size: 17px; font-weight: 600; color: #e6edf3; line-height: 1.3; }
-          .stat-detail { margin: 4px 0 0; font-size: 11px; color: #6e7681; }
+          .stat-card dt { font-size: 11px; color: #8b949e; font-weight: 600; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.4px; }
+          .stat-card dd { margin: 0; font-size: 15px; font-weight: 600; color: #e6edf3; line-height: 1.3; word-break: break-all; }
+
+          .section-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: #8b949e;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            margin: 18px 0 10px;
+          }
+
+          .bots-list { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+
+          .bot-card {
+            background: #161b22;
+            border: 1px solid #21262d;
+            border-radius: 12px;
+            padding: 14px 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            transition: border-color 0.2s;
+          }
+          .bot-card.connected    { border-color: #238636; }
+          .bot-card.connecting   { border-color: #9e6a03; }
+          .bot-card.reconnecting { border-color: #9e6a03; }
+          .bot-card.stopped      { border-color: #21262d; opacity: 0.85; }
+
+          .bot-info { min-width: 0; flex: 1; }
+          .bot-head { display: flex; align-items: center; gap: 8px; }
+          .bot-dot {
+            width: 9px; height: 9px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            background: #484f58;
+          }
+          .bot-dot.connected    { background: #3fb950; box-shadow: 0 0 8px rgba(63,185,80,0.6); }
+          .bot-dot.connecting,
+          .bot-dot.reconnecting { background: #d29922; }
+          .bot-dot.stopped      { background: #484f58; }
+
+          .bot-name {
+            font-size: 15px;
+            font-weight: 700;
+            color: #f0f6fc;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          .bot-badge {
+            font-size: 10.5px;
+            font-weight: 600;
+            padding: 2px 7px;
+            border-radius: 12px;
+            text-transform: uppercase;
+            letter-spacing: 0.3px;
+            flex-shrink: 0;
+          }
+          .bot-badge.connected    { background: #0d2218; color: #3fb950; border: 1px solid #238636; }
+          .bot-badge.connecting,
+          .bot-badge.reconnecting { background: #1e1a0c; color: #d29922; border: 1px solid #9e6a03; }
+          .bot-badge.stopped      { background: #21262d; color: #8b949e; border: 1px solid #30363d; }
+
+          .bot-meta {
+            font-size: 12px;
+            color: #8b949e;
+            margin-top: 4px;
+            font-family: 'SF Mono', 'Fira Code', monospace;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+
+          .toggle-btn {
+            min-width: 76px;
+            min-height: 38px;
+            padding: 6px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+            flex-shrink: 0;
+            transition: opacity 0.15s, filter 0.15s;
+          }
+          .toggle-btn:hover    { filter: brightness(1.12); }
+          .toggle-btn:disabled { opacity: 0.5; cursor: wait; }
+          .toggle-on  { background: #0d2218; border: 1.5px solid #238636; color: #3fb950; }
+          .toggle-off { background: #200d0d; border: 1.5px solid #da3633; color: #f85149; }
 
           .controls { margin-top: 8px; }
           .btn-grid { display: grid; gap: 10px; margin-bottom: 10px; }
           .btn-grid-2 { grid-template-columns: 1fr 1fr; }
 
           .btn-primary {
-            min-height: 52px; border-radius: 10px;
-            font-size: 15px; font-weight: 700;
-            cursor: pointer; letter-spacing: 0.3px;
+            min-height: 46px; border-radius: 10px;
+            font-size: 14px; font-weight: 700;
+            cursor: pointer; letter-spacing: 0.2px;
             transition: opacity 0.2s, filter 0.2s;
             font-family: inherit;
           }
@@ -126,7 +264,7 @@ app.get('/', (req, res) => {
           .btn-stop  { border: 2px solid #da3633; background: #200d0d; color: #f85149; }
 
           .btn-secondary {
-            min-height: 44px; border-radius: 10px;
+            min-height: 42px; border-radius: 10px;
             border: 1px solid #21262d; background: #161b22; color: #8b949e;
             font-size: 13px; font-weight: 500;
             text-decoration: none;
@@ -136,129 +274,175 @@ app.get('/', (req, res) => {
           }
           .btn-secondary:hover { background: #21262d; color: #c9d1d9; }
 
-          footer { margin-top: 20px; text-align: center; }
+          footer { margin-top: 18px; text-align: center; }
           footer p { font-size: 12px; color: #484f58; margin: 0; }
         </style>
       </head>
       <body>
         <main role="main" aria-label="AFK Bot Dashboard">
-
           <header>
             <h1>AFK Bot Dashboard</h1>
-            <p>Minecraft server bot &middot; Live status</p>
+            <p>Multi-account Minecraft AFK bot &middot; Turn each account ON/OFF</p>
           </header>
 
-          <section
-            id="status-section"
-            role="status"
-            aria-live="polite"
-            aria-label="Bot connection status"
-            class="status-section offline"
-          >
-            <div id="status-icon" aria-hidden="true" class="status-icon offline">&#x2717;</div>
-            <div>
-              <div id="status-label" class="status-label offline">Connecting…</div>
-              <div id="status-detail" class="status-detail">Establishing connection</div>
+          <section id="status-section" role="status" aria-live="polite" class="status-section offline">
+            <div class="status-left">
+              <div id="status-icon" aria-hidden="true" class="status-icon offline">&#x2717;</div>
+              <div>
+                <div id="status-label" class="status-label offline">Loading…</div>
+                <div id="status-detail" class="status-detail">Checking bot status</div>
+              </div>
             </div>
           </section>
 
-          <section aria-label="Bot statistics">
-            <dl>
-              <div class="stat-card">
-                <dt>Uptime</dt>
-                <dd id="uptime-text">—</dd>
-                <p class="stat-detail">Time since last connection</p>
-              </div>
-              <div class="stat-card">
-                <dt>Coordinates</dt>
-                <dd id="coords-text">Searching…</dd>
-                <p class="stat-detail">Bot's current in-game position</p>
-              </div>
-              <div class="stat-card">
-                <dt>Server address</dt>
-                <dd>${config.server.ip}</dd>
-                <p class="stat-detail">Minecraft server hostname</p>
-              </div>
-            </dl>
+          <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+          <section class="summary-grid" aria-label="Summary statistics">
+            <div class="stat-card">
+              <dt>Uptime</dt>
+              <dd id="uptime-text">—</dd>
+            </div>
+            <div class="stat-card">
+              <dt>Server</dt>
+              <dd>${escapeHTMLServer(config.server.ip)}:${escapeHTMLServer(config.server.port)}</dd>
+            </div>
           </section>
 
-          <section class="controls" aria-label="Bot controls">
+          <div class="section-title">Accounts (<span id="accounts-summary">0 / 0 online</span>)</div>
+          <section id="bots-list" class="bots-list" aria-label="Bot accounts"></section>
+
+          <section class="controls" aria-label="Global bot controls">
             <div class="btn-grid btn-grid-2">
-              <button class="btn-primary btn-start" onclick="startBot()" aria-label="Start bot">Start bot</button>
-              <button class="btn-primary btn-stop" onclick="stopBot()" aria-label="Stop bot">Stop bot</button>
+              <button class="btn-primary btn-start" onclick="startAllBots()">Start All</button>
+              <button class="btn-primary btn-stop" onclick="stopAllBots()">Stop All</button>
             </div>
             <div class="btn-grid btn-grid-2">
-              <a href="/tutorial" class="btn-secondary" aria-label="View setup guide">Setup guide</a>
-              <a href="/logs" class="btn-secondary" aria-label="View bot logs">View logs</a>
+              <a href="/tutorial" class="btn-secondary">Setup guide</a>
+              <a href="/logs" class="btn-secondary">View logs</a>
             </div>
           </section>
 
           <footer>
-            <p>Status updates every 5 seconds</p>
+            <p>Status updates every 3 seconds &middot; Edit usernames in settings.json</p>
           </footer>
-
         </main>
 
         <script>
+          var toastTimer = null;
+          function showToast(msg, ok) {
+            var el = document.getElementById('toast');
+            el.textContent = msg;
+            el.className = 'toast show ' + (ok ? 'ok' : 'err');
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(function() { el.className = 'toast'; }, 3500);
+          }
+
           function formatUptime(s) {
-            const h = Math.floor(s / 3600);
-            const m = Math.floor((s % 3600) / 60);
-            const sec = s % 60;
+            var h = Math.floor(s / 3600);
+            var m = Math.floor((s % 3600) / 60);
+            var sec = s % 60;
             if (h > 0) return h + 'h ' + m + 'm ' + sec + 's';
             if (m > 0) return m + 'm ' + sec + 's';
-            return sec + ' seconds';
+            return sec + 's';
+          }
+
+          function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+              return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
+          }
+
+          function renderBots(bots) {
+            var container = document.getElementById('bots-list');
+            container.innerHTML = bots.map(function(b) {
+              var st = b.status; // connected | connecting | reconnecting | stopped
+              var badgeText = st === 'connected' ? 'Online' : st === 'connecting' ? 'Connecting' : st === 'reconnecting' ? 'Retrying' : 'OFF';
+              var meta;
+              if (b.coords) {
+                meta = 'X ' + Math.floor(b.coords.x) + ', Y ' + Math.floor(b.coords.y) + ', Z ' + Math.floor(b.coords.z);
+              } else if (st === 'stopped') {
+                meta = 'Account disabled (click ON to join)';
+              } else if (st === 'reconnecting') {
+                meta = 'Reconnecting (attempt #' + b.reconnectAttempts + ')';
+              } else {
+                meta = 'Connecting to ' + b.server + '…';
+              }
+              var btnClass = b.running ? 'toggle-btn toggle-off' : 'toggle-btn toggle-on';
+              var btnLabel = b.running ? 'Turn OFF' : 'Turn ON';
+              var action = b.running ? 'stop' : 'start';
+              return '<div class="bot-card ' + st + '">' +
+                '<div class="bot-info">' +
+                  '<div class="bot-head">' +
+                    '<span class="bot-dot ' + st + '"></span>' +
+                    '<span class="bot-name">#' + b.id + ' ' + esc(b.username) + '</span>' +
+                    '<span class="bot-badge ' + st + '">' + badgeText + '</span>' +
+                  '</div>' +
+                  '<div class="bot-meta">' + esc(meta) + '</div>' +
+                '</div>' +
+                '<button class="' + btnClass + '" onclick="toggleBot(' + b.id + ', \\'' + action + '\\', this)">' + btnLabel + '</button>' +
+              '</div>';
+            }).join('');
           }
 
           async function update() {
             try {
-              const r = await fetch('/health');
-              const data = await r.json();
-              const online = data.status === 'connected';
+              var r = await fetch('/health');
+              var data = await r.json();
+              var bots = data.bots || [];
+              var online = data.onlineCount || 0;
+              var total = data.totalCount || bots.length;
+              var running = bots.filter(function(b) { return b.running; }).length;
 
-              const section = document.getElementById('status-section');
-              const icon    = document.getElementById('status-icon');
-              const label   = document.getElementById('status-label');
-              const detail  = document.getElementById('status-detail');
+              var mode = online > 0 ? (online === running && running > 0 ? 'online' : 'partial') : (running > 0 ? 'partial' : 'offline');
+              var section = document.getElementById('status-section');
+              var icon    = document.getElementById('status-icon');
+              var label   = document.getElementById('status-label');
+              var detail  = document.getElementById('status-detail');
 
-              section.className = 'status-section ' + (online ? 'online' : 'offline');
-              icon.className    = 'status-icon '    + (online ? 'online' : 'offline');
-              icon.textContent  = online ? '✓' : '✗';
-              label.className   = 'status-label '   + (online ? 'online' : 'offline');
-              label.textContent = online ? 'Connected' : 'Disconnected';
-              detail.textContent = online ? 'Bot is active on the server' : 'Attempting to reconnect';
+              section.className = 'status-section ' + mode;
+              icon.className    = 'status-icon ' + mode;
+              icon.textContent  = online > 0 ? '✓' : (running > 0 ? '…' : '✗');
+              label.className   = 'status-label ' + mode;
+              label.textContent = online + ' / ' + total + ' Bots Online';
+              detail.textContent = running + ' account(s) turned ON · ' + (data.memoryUsage ? data.memoryUsage.toFixed(1) + ' MB RAM' : '');
 
               document.getElementById('uptime-text').textContent = formatUptime(data.uptime);
-
-              if (data.coords) {
-                const x = Math.floor(data.coords.x);
-                const y = Math.floor(data.coords.y);
-                const z = Math.floor(data.coords.z);
-                document.getElementById('coords-text').textContent = 'X ' + x + ', Y ' + y + ', Z ' + z;
-              } else {
-                document.getElementById('coords-text').textContent = 'Searching…';
-              }
+              document.getElementById('accounts-summary').textContent = online + ' / ' + total + ' online';
+              renderBots(bots);
             } catch (e) {
-              const label = document.getElementById('status-label');
+              var label = document.getElementById('status-label');
               label.className = 'status-label offline';
               label.textContent = 'Unreachable';
             }
           }
 
-          async function startBot() {
-            const r = await fetch('/start', { method: 'POST' });
-            const data = await r.json();
-            alert(data.success ? 'Bot started!' : data.msg);
+          async function toggleBot(id, action, btn) {
+            if (btn) btn.disabled = true;
+            try {
+              var r = await fetch('/bots/' + id + '/' + action, { method: 'POST' });
+              var data = await r.json();
+              showToast(data.msg || (action === 'start' ? 'Bot started!' : 'Bot stopped!'), data.success);
+            } catch (e) {
+              showToast('Request failed.', false);
+            }
             update();
           }
 
-          async function stopBot() {
-            const r = await fetch('/stop', { method: 'POST' });
-            const data = await r.json();
-            alert(data.success ? 'Bot stopped!' : data.msg);
+          async function startAllBots() {
+            var r = await fetch('/start', { method: 'POST' });
+            var data = await r.json();
+            showToast(data.msg || 'Starting all bots!', data.success);
             update();
           }
 
-          setInterval(update, 5000);
+          async function stopAllBots() {
+            var r = await fetch('/stop', { method: 'POST' });
+            var data = await r.json();
+            showToast(data.msg || 'All bots stopped!', data.success);
+            update();
+          }
+
+          setInterval(update, 3000);
           update();
         </script>
       </body>
@@ -465,13 +649,22 @@ app.get("/tutorial", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
+  const bots = botManagers.map((m) => m.getSummary());
+  const onlineBots = bots.filter((b) => b.connected);
+  const firstOnline = botManagers.find((m) => m.state.connected) || botManagers[0];
   res.json({
-    status: botState.connected ? "connected" : "disconnected",
-    uptime: Math.floor((Date.now() - botState.startTime) / 1000),
-    coords: bot && bot.entity ? bot.entity.position : null,
-    lastActivity: botState.lastActivity,
-    reconnectAttempts: botState.reconnectAttempts,
+    status: onlineBots.length > 0 ? "connected" : "disconnected",
+    onlineCount: onlineBots.length,
+    totalCount: bots.length,
+    uptime: Math.floor((Date.now() - processStartTime) / 1000),
+    coords:
+      firstOnline && firstOnline.bot && firstOnline.bot.entity
+        ? firstOnline.bot.entity.position
+        : null,
+    lastActivity: firstOnline ? firstOnline.state.lastActivity : processStartTime,
+    reconnectAttempts: bots.reduce((sum, b) => sum + b.reconnectAttempts, 0),
     memoryUsage: process.memoryUsage().heapUsed / 1024 / 1024,
+    bots,
   });
 });
 
@@ -777,6 +970,10 @@ app.get("/logs", (req, res) => {
             <div class="console-wrap">
               <div class="cmd-suggestions" id="cmd-suggestions"></div>
               <div class="console-row">
+                <select id="bot-target" aria-label="Target bot" style="background:#161b22;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:4px 8px;font-size:12px;font-family:inherit;max-width:130px;">
+                  <option value="all">All online</option>
+                  ${botManagers.map((m) => `<option value="${m.id}">#${m.id} ${escapeHTML(m.username)}</option>`).join("")}
+                </select>
                 <span class="console-prompt">&gt;</span>
                 <input
                   id="console-input"
@@ -921,15 +1118,17 @@ app.get("/logs", (req, res) => {
             function sendCommand() {
               var cmd = input.value.trim();
               if (!cmd) return;
+              var targetEl = document.getElementById('bot-target');
+              var botId = targetEl ? targetEl.value : 'all';
               hideSuggestions();
               input.value = '';
               sendBtn.disabled = true;
-              appendLocalEntry('> ' + cmd, 'control');
+              appendLocalEntry('> [' + (botId === 'all' ? 'ALL' : '#' + botId) + '] ' + cmd, 'control');
 
               fetch('/command', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ command: cmd })
+                body: JSON.stringify({ command: cmd, botId: botId })
               })
               .then(function(r) { return r.json(); })
               .then(function(data) {
@@ -974,46 +1173,109 @@ app.get("/logs", (req, res) => {
   `);
 });
 
-let botRunning = true;
+function findBotManager(idOrName) {
+  if (idOrName == null) return null;
+  const raw = String(idOrName).trim();
+  const byId = botManagers.find((m) => String(m.id) === raw);
+  if (byId) return byId;
+  return (
+    botManagers.find((m) => m.username.toLowerCase() === raw.toLowerCase()) ||
+    null
+  );
+}
+
+app.get("/bots", (req, res) => {
+  res.json({ bots: botManagers.map((m) => m.getSummary()) });
+});
+
+app.post("/bots/:id/start", (req, res) => {
+  const mgr = findBotManager(req.params.id);
+  if (!mgr) return res.status(404).json({ success: false, msg: "Bot not found." });
+  if (mgr.running) {
+    return res.json({ success: false, msg: `${mgr.username} is already ON.` });
+  }
+  mgr.start(0);
+  saveSettingsEnabledState();
+  addLog(`[Control] Turned ON #${mgr.id} (${mgr.username})`);
+  res.json({ success: true, msg: `${mgr.username} turned ON!`, bot: mgr.getSummary() });
+});
+
+app.post("/bots/:id/stop", (req, res) => {
+  const mgr = findBotManager(req.params.id);
+  if (!mgr) return res.status(404).json({ success: false, msg: "Bot not found." });
+  if (!mgr.running) {
+    return res.json({ success: false, msg: `${mgr.username} is already OFF.` });
+  }
+  mgr.stop();
+  saveSettingsEnabledState();
+  addLog(`[Control] Turned OFF #${mgr.id} (${mgr.username})`);
+  res.json({ success: true, msg: `${mgr.username} turned OFF.`, bot: mgr.getSummary() });
+});
+
+app.post("/bots/:id/toggle", (req, res) => {
+  const mgr = findBotManager(req.params.id);
+  if (!mgr) return res.status(404).json({ success: false, msg: "Bot not found." });
+  if (mgr.running) {
+    mgr.stop();
+    saveSettingsEnabledState();
+    addLog(`[Control] Turned OFF #${mgr.id} (${mgr.username})`);
+    return res.json({ success: true, msg: `${mgr.username} turned OFF.`, bot: mgr.getSummary() });
+  }
+  mgr.start(0);
+  saveSettingsEnabledState();
+  addLog(`[Control] Turned ON #${mgr.id} (${mgr.username})`);
+  return res.json({ success: true, msg: `${mgr.username} turned ON!`, bot: mgr.getSummary() });
+});
 
 app.post("/start", (req, res) => {
-  if (botRunning) return res.json({ success: false, msg: "Already running" });
-
-  botRunning = true;
-  createBot();
-  addLog("[Control] Bot started");
-
-  res.json({ success: true });
+  const staggerMs =
+    config["multi-bot"] && typeof config["multi-bot"]["stagger-delay"] === "number"
+      ? config["multi-bot"]["stagger-delay"]
+      : 6000;
+  let started = 0;
+  botManagers.forEach((mgr) => {
+    if (!mgr.running) {
+      mgr.start(started * staggerMs);
+      started++;
+    }
+  });
+  saveSettingsEnabledState();
+  if (started === 0) {
+    return res.json({ success: false, msg: "All bots are already ON." });
+  }
+  addLog(`[Control] Started ${started} bot(s) (staggered ${staggerMs}ms)`);
+  res.json({ success: true, msg: `Starting ${started} bot(s)!` });
 });
 
 app.post("/stop", (req, res) => {
-  if (!botRunning) return res.json({ success: false, msg: "Already stopped" });
-
-  botRunning = false;
-
-  if (bot) {
-    bot.end();
-    bot = null;
+  let stopped = 0;
+  botManagers.forEach((mgr) => {
+    if (mgr.running) {
+      mgr.stop();
+      stopped++;
+    }
+  });
+  saveSettingsEnabledState();
+  if (stopped === 0) {
+    return res.json({ success: false, msg: "All bots are already OFF." });
   }
-
-  clearAllIntervals();
-  addLog("[Control] Bot stopped");
-
-  res.json({ success: true });
+  addLog(`[Control] Stopped ${stopped} bot(s)`);
+  res.json({ success: true, msg: `Stopped ${stopped} bot(s).` });
 });
 
 app.post("/command", express.json(), (req, res) => {
   const cmd = (req.body.command || "").trim();
+  const botId = req.body.botId != null ? String(req.body.botId).trim() : "all";
   if (!cmd) return res.json({ success: false, msg: "Empty command." });
 
-  addLog(`[Console] > ${cmd}`);
+  addLog(`[Console] (${botId}) > ${cmd}`);
 
   if (cmd === "/help") {
     const lines = [
       "Available commands:",
       "  /help          - Show this help message",
-      "  /pos           - Show bot's current coordinates",
-      "  /status        - Show bot connection status",
+      "  /pos           - Show coordinates for selected bot(s)",
+      "  /status        - Show status for all bots",
       "  /list          - Ask server for player list",
       "  /say <message> - Send a chat message in-game",
       "  /<anything>    - Send any Minecraft command directly",
@@ -1023,39 +1285,62 @@ app.post("/command", express.json(), (req, res) => {
     return res.json({ success: true, msg: lines.join("\n") });
   }
 
+  const targets =
+    botId === "all" || botId === ""
+      ? botManagers.filter((m) => m.running && m.bot)
+      : [findBotManager(botId)].filter(Boolean);
+
   if (cmd === "/pos" || cmd === "/coords") {
-    const pos = bot && bot.entity ? bot.entity.position : null;
-    const msg = pos
-      ? `Position: X=${Math.floor(pos.x)}  Y=${Math.floor(pos.y)}  Z=${Math.floor(pos.z)}`
-      : "Position unavailable (bot not spawned).";
+    if (targets.length === 0) {
+      return res.json({ success: false, msg: "No active bots." });
+    }
+    const lines = targets.map((m) => {
+      const pos = m.bot && m.bot.entity ? m.bot.entity.position : null;
+      return pos
+        ? `#${m.id} ${m.username}: X=${Math.floor(pos.x)} Y=${Math.floor(pos.y)} Z=${Math.floor(pos.z)}`
+        : `#${m.id} ${m.username}: unavailable (not spawned)`;
+    });
+    const msg = lines.join("\n");
     addLog(`[Console] ${msg}`);
     return res.json({ success: true, msg });
   }
 
   if (cmd === "/status") {
-    const status = botState.connected ? "Connected" : "Disconnected";
-    const uptime = Math.floor((Date.now() - botState.startTime) / 1000);
-    const msg = `Status: ${status} | Uptime: ${uptime}s | Reconnects: ${botState.reconnectAttempts}`;
+    const lines = botManagers.map((m) => {
+      const s = m.getSummary();
+      return `#${s.id} ${s.username}: ${s.status} | Uptime: ${s.uptime}s | Reconnects: ${s.reconnectAttempts}`;
+    });
+    const msg = lines.join("\n");
     addLog(`[Console] ${msg}`);
     return res.json({ success: true, msg });
   }
 
-  if (!bot || typeof bot.chat !== "function") {
-    const msg = bot
-      ? "Bot is still connecting — try again in a moment."
-      : "Bot is not running.";
+  const readyTargets = targets.filter(
+    (m) => m.bot && typeof m.bot.chat === "function",
+  );
+  if (readyTargets.length === 0) {
+    const msg =
+      botId === "all"
+        ? "No bots are currently online."
+        : "Selected bot is not connected.";
     addLog(`[Console] ${msg}`);
     return res.json({ success: false, msg });
   }
 
-  try {
-    bot.chat(cmd);
-    addLog(`[Console] Sent to server: ${cmd}`);
-    return res.json({ success: true, msg: `Sent: ${cmd}` });
-  } catch (err) {
-    addLog(`[Console] Error: ${err.message}`);
-    return res.json({ success: false, msg: err.message });
+  const results = [];
+  let sentCount = 0;
+  for (const m of readyTargets) {
+    try {
+      m.bot.chat(cmd);
+      sentCount++;
+      results.push(`[${m.username}] Sent: ${cmd}`);
+    } catch (err) {
+      results.push(`[${m.username}] Error: ${err.message}`);
+    }
   }
+  const msg = results.join("\n");
+  addLog(`[Console] ${msg}`);
+  return res.json({ success: sentCount > 0, msg });
 });
 
 // ============================================================
@@ -1131,59 +1416,9 @@ setInterval(
 // ============================================================
 // RECONNECTION & TIMEOUT MANAGEMENT
 // ============================================================
-let bot = null;
-let activeIntervals = [];
-let reconnectTimeoutId = null;
-let connectionTimeoutId = null;
-let isReconnecting = false;
-
-function clearBotTimeouts() {
-  if (reconnectTimeoutId) {
-    clearTimeout(reconnectTimeoutId);
-    reconnectTimeoutId = null;
-  }
-  if (connectionTimeoutId) {
-    clearTimeout(connectionTimeoutId);
-    connectionTimeoutId = null;
-  }
-}
-
 // FIX: Discord rate limiting - track last send time
 let lastDiscordSend = 0;
 const DISCORD_RATE_LIMIT_MS = 5000; // min 5s between webhook calls
-
-function clearAllIntervals() {
-  addLog(`[Cleanup] Clearing ${activeIntervals.length} intervals`);
-  activeIntervals.forEach((id) => clearInterval(id));
-  activeIntervals = [];
-}
-
-function addInterval(callback, delay) {
-  const id = setInterval(callback, delay);
-  activeIntervals.push(id);
-  return id;
-}
-
-function getReconnectDelay() {
-  if (botState.wasThrottled) {
-    botState.wasThrottled = false;
-    const throttleDelay = 60000 + Math.floor(Math.random() * 60000);
-    addLog(
-      `[Bot] Throttle detected - using extended delay: ${throttleDelay / 1000}s`,
-    );
-    return throttleDelay;
-  }
-
-  // FIX: read auto-reconnect-delay from settings as base delay
-  const baseDelay = config.utils["auto-reconnect-delay"] || 3000;
-  const maxDelay = config.utils["max-reconnect-delay"] || 30000;
-  const delay = Math.min(
-    baseDelay * Math.pow(2, botState.reconnectAttempts),
-    maxDelay,
-  );
-  const jitter = Math.floor(Math.random() * 2000);
-  return delay + jitter;
-}
 
 const FALLBACK_VALID_PACKETS = {
   configuration: new Set([
@@ -1279,7 +1514,7 @@ function hasInvalidMoveValues(name, params) {
  *    which triggers "moved too quickly!" / "Invalid move player packet received".
  * 3. Any NaN/Infinity coordinate or rotation value is also dropped before sending.
  */
-function guardProtocolStateWrites(bot) {
+function guardProtocolStateWrites(bot, logFn = addLog) {
   const client = bot && bot._client;
   if (!client || typeof client.write !== "function") return;
   const origWrite = client.write.bind(client);
@@ -1315,7 +1550,7 @@ function guardProtocolStateWrites(bot) {
     const now = Date.now();
     if (now - lastWarnAt > 5000) {
       lastWarnAt = now;
-      addLog(msg);
+      logFn(msg);
     }
   };
 
@@ -1380,258 +1615,391 @@ function sanitizeInvalidSkinTextures(bot) {
   };
 }
 
-function createBot() {
-  if (isReconnecting) {
-    addLog("[Bot] Already reconnecting, skipping...");
-    return;
-  }
-
-  // Cleanup previous bot properly to avoid ghost bots
-  if (bot) {
-    clearAllIntervals();
-    try {
-      bot.removeAllListeners();
-      bot.end();
-    } catch (e) {
-      addLog("[Cleanup] Error ending previous bot:", e.message);
+// ============================================================
+// MULTI-BOT MANAGER (Per-account isolated state & ON/OFF control)
+// ============================================================
+function buildBotConfig(account) {
+  const server = Object.assign({}, config.server, account.server || {});
+  const utils = Object.assign({}, config.utils);
+  if (config.utils && config.utils["auto-auth"]) {
+    utils["auto-auth"] = Object.assign({}, config.utils["auto-auth"]);
+    if (typeof account.authPassword === "string" && account.authPassword.length > 0) {
+      utils["auto-auth"].password = account.authPassword;
     }
-    bot = null;
   }
+  return Object.assign({}, config, {
+    "bot-account": {
+      username: account.username,
+      password: account.password || "",
+      type: account.type || "offline",
+    },
+    server,
+    utils,
+  });
+}
 
-  addLog(`[Bot] Creating bot instance...`);
-  addLog(`[Bot] Connecting to ${config.server.ip}:${config.server.port}`);
+function createBotManager(account, index) {
+  const id = index + 1;
+  const botConfig = buildBotConfig(account);
+  const username = account.username || `Bot${id}`;
 
-  try {
-    // FIX: use version:false to auto-detect server version so the bot can join any server.
-    // If the user explicitly sets a version in settings.json it is still respected.
-    const botVersion =
-      config.server.version && config.server.version.trim() !== ""
-        ? config.server.version
-        : false;
-    bot = mineflayer.createBot({
-      username: config["bot-account"].username,
-      password: config["bot-account"].password || undefined,
-      auth: config["bot-account"].type,
-      host: config.server.ip,
-      port: config.server.port,
-      version: botVersion,
-      hideErrors: false,
-      checkTimeoutInterval: 600000,
-    });
-
-    // Prevent invalid play packets (e.g. position/player_input) from being
-    // serialized as corrupt 0x00 bytes during Velocity `configuration` phase.
-    guardProtocolStateWrites(bot);
-
-    // Workaround for mineflayer 4.35.0 crash when a server sends non-JSON
-    // base64 skin texture properties in `player_info` (entities.js:956).
-    sanitizeInvalidSkinTextures(bot);
-
-    // Attach 1.21.6+ Dialog UI auto-login BEFORE spawn so configuration-phase
-    // login dialogs (e.g. "Verification Required") are handled automatically.
-    const dialogAuthState = setupDialogAuth(bot, config, addLog);
-
-    bot.loadPlugin(pathfinder);
-
-    // FIX: connection timeout - end the old bot before reconnecting to avoid ghost bots
-    clearBotTimeouts();
-    connectionTimeoutId = setTimeout(() => {
-      if (!botState.connected) {
-        addLog("[Bot] Connection timeout - no spawn received");
-        try {
-          bot.removeAllListeners();
-          bot.end();
-        } catch (e) {
-          /* ignore */
-        }
-        bot = null;
-        scheduleReconnect();
+  const mgr = {
+    id,
+    username,
+    enabled: Boolean(account.enabled),
+    running: false,
+    bot: null,
+    activeIntervals: [],
+    activeTimeouts: [],
+    reconnectTimeoutId: null,
+    connectionTimeoutId: null,
+    startDelayTimeoutId: null,
+    isReconnecting: false,
+    spawnHandled: false,
+    botConfig,
+    state: {
+      connected: false,
+      lastActivity: Date.now(),
+      reconnectAttempts: 0,
+      startTime: Date.now(),
+      errors: [],
+      wasThrottled: false,
+    },
+    log(msg, extra) {
+      if (extra !== undefined) {
+        addLog(`[${username}] ${msg} ${extra}`);
+      } else {
+        addLog(`[${username}] ${msg}`);
       }
-    }, 150000); // 150s - Aternos servers can take 90-120s to finish spawning a player
-
-    // FIX: guard against spawn firing twice (can happen on some servers)
-    let spawnHandled = false;
-
-    // Pause module actions during Velocity `play -> configuration` server switches
-    // and resume cleanly when returning to `play`.
-    bot._client.on("state", (newState, oldState) => {
-      if (newState === "configuration" && oldState === "play") {
-        botState.connected = false;
-        addLog("[Bot] Server switching (play -> configuration), pausing actions...");
-      } else if (newState === "play" && oldState === "configuration" && spawnHandled) {
-        botState.connected = true;
-        botState.lastActivity = Date.now();
-        addLog("[Bot] Re-entered play state, resuming actions.");
+    },
+    addInterval(callback, delay) {
+      const tid = setInterval(callback, delay);
+      mgr.activeIntervals.push(tid);
+      return tid;
+    },
+    addTimeout(callback, delay) {
+      const tid = setTimeout(() => {
+        mgr.activeTimeouts = mgr.activeTimeouts.filter((t) => t !== tid);
+        callback();
+      }, delay);
+      mgr.activeTimeouts.push(tid);
+      return tid;
+    },
+    clearAllTimers() {
+      if (mgr.activeIntervals.length > 0) {
+        mgr.log(`[Cleanup] Clearing ${mgr.activeIntervals.length} intervals`);
       }
-    });
-
-    bot.once("spawn", () => {
-      if (spawnHandled) return;
-      spawnHandled = true;
-
-      clearBotTimeouts();
-      botState.connected = true;
-      botState.lastActivity = Date.now();
-      botState.reconnectAttempts = 0;
-      isReconnecting = false;
-
-      addLog(
-        `[Bot] [+] Successfully spawned on server! (Version: ${bot.version})`,
+      mgr.activeIntervals.forEach((tid) => clearInterval(tid));
+      mgr.activeIntervals = [];
+      mgr.activeTimeouts.forEach((tid) => clearTimeout(tid));
+      mgr.activeTimeouts = [];
+    },
+    clearBotTimeouts() {
+      if (mgr.reconnectTimeoutId) {
+        clearTimeout(mgr.reconnectTimeoutId);
+        mgr.reconnectTimeoutId = null;
+      }
+      if (mgr.connectionTimeoutId) {
+        clearTimeout(mgr.connectionTimeoutId);
+        mgr.connectionTimeoutId = null;
+      }
+      if (mgr.startDelayTimeoutId) {
+        clearTimeout(mgr.startDelayTimeoutId);
+        mgr.startDelayTimeoutId = null;
+      }
+    },
+    getReconnectDelay() {
+      if (mgr.state.wasThrottled) {
+        mgr.state.wasThrottled = false;
+        const throttleDelay = 60000 + Math.floor(Math.random() * 60000);
+        mgr.log(`[Bot] Throttle detected - extended delay: ${(throttleDelay / 1000).toFixed(1)}s`);
+        return throttleDelay;
+      }
+      const baseDelay = botConfig.utils["auto-reconnect-delay"] || 3000;
+      const maxDelay = botConfig.utils["max-reconnect-delay"] || 30000;
+      const delay = Math.min(
+        baseDelay * Math.pow(2, mgr.state.reconnectAttempts),
+        maxDelay,
       );
-      if (
-        config.discord &&
-        config.discord.events &&
-        config.discord.events.connect
-      ) {
-        sendDiscordWebhook(
-          `[+] **Connected** to \`${config.server.ip}\``,
-          0x4ade80,
-        );
+      const jitter = Math.floor(Math.random() * 2000);
+      return delay + jitter;
+    },
+    getSummary() {
+      let status = "stopped";
+      if (mgr.running) {
+        if (mgr.state.connected) status = "connected";
+        else if (mgr.isReconnecting) status = "reconnecting";
+        else status = "connecting";
       }
-
-      // FIX: use bot.version (auto-detected) instead of config value so minecraft-data always matches
-      const mcData = require("minecraft-data")(bot.version);
-      const defaultMove = new Movements(bot, mcData);
-      defaultMove.allowFreeMotion = false;
-      defaultMove.canDig = false;
-      defaultMove.liquidCost = 1000;
-      defaultMove.fallDamageCost = 1000;
-
-      initializeModules(bot, mcData, defaultMove, dialogAuthState);
-
-      // Attempt creative mode (only works if bot has OP and enabled in settings)
-      setTimeout(() => {
-        if (bot && botState.connected && config.server["try-creative"]) {
-          bot.chat("/gamemode creative");
-          addLog("[INFO] Attempted to set creative mode (requires OP)");
+      return {
+        id: mgr.id,
+        username: mgr.username,
+        enabled: mgr.enabled,
+        running: mgr.running,
+        connected: mgr.state.connected,
+        status,
+        uptime: mgr.running
+          ? Math.floor((Date.now() - mgr.state.startTime) / 1000)
+          : 0,
+        coords:
+          mgr.bot && mgr.bot.entity ? mgr.bot.entity.position : null,
+        reconnectAttempts: mgr.state.reconnectAttempts,
+        server: `${botConfig.server.ip}:${botConfig.server.port}`,
+      };
+    },
+    start(delayMs = 0) {
+      mgr.enabled = true;
+      mgr.running = true;
+      mgr.isReconnecting = false;
+      mgr.state.reconnectAttempts = 0;
+      mgr.state.startTime = Date.now();
+      mgr.clearBotTimeouts();
+      if (delayMs > 0) {
+        mgr.log(`[Bot] Scheduled to join in ${(delayMs / 1000).toFixed(1)}s...`);
+        mgr.startDelayTimeoutId = setTimeout(() => {
+          mgr.startDelayTimeoutId = null;
+          if (!mgr.running) return;
+          mgr.connect();
+        }, delayMs);
+      } else {
+        mgr.connect();
+      }
+    },
+    stop() {
+      mgr.enabled = false;
+      mgr.running = false;
+      mgr.isReconnecting = false;
+      mgr.spawnHandled = false;
+      mgr.state.connected = false;
+      mgr.clearBotTimeouts();
+      mgr.clearAllTimers();
+      if (mgr.bot) {
+        const old = mgr.bot;
+        mgr.bot = null;
+        try {
+          old.removeAllListeners();
+          old.end("stopped");
+        } catch (e) {
+          mgr.log("[Cleanup] Error ending bot:", e.message);
         }
-      }, 3000);
-
-      bot.on("messagestr", (message) => {
-        if (
-          message.includes("commands.gamemode.success.self") ||
-          message.includes("Set own game mode to Creative Mode")
-        ) {
-          addLog("[INFO] Bot is now in Creative Mode.");
+      }
+    },
+    scheduleReconnect() {
+      if (!mgr.running) return;
+      if (mgr.reconnectTimeoutId) {
+        return;
+      }
+      mgr.isReconnecting = true;
+      mgr.state.reconnectAttempts++;
+      const delay = mgr.getReconnectDelay();
+      mgr.log(`[Bot] Reconnecting in ${(delay / 1000).toFixed(1)}s (attempt #${mgr.state.reconnectAttempts})`);
+      mgr.reconnectTimeoutId = setTimeout(() => {
+        mgr.reconnectTimeoutId = null;
+        mgr.isReconnecting = false;
+        if (!mgr.running) return;
+        mgr.connect();
+      }, delay);
+    },
+    connect() {
+      if (!mgr.running) return;
+      if (mgr.bot) {
+        const prev = mgr.bot;
+        mgr.bot = null;
+        mgr.clearAllTimers();
+        try {
+          prev.removeAllListeners();
+          prev.end();
+        } catch (e) {
+          mgr.log("[Cleanup] Error ending previous bot:", e.message);
         }
-      });
-    });
-
-    // FIX: 'kicked' fires before 'end'. Remove the scheduleReconnect from 'kicked'
-    // so that 'end' is the single source of reconnect truth, preventing double-trigger.
-    bot.on("kicked", (reason) => {
-      // FIX: stringify reason if it's an object to make it readable in logs
-      const kickReason =
-        typeof reason === "object" ? JSON.stringify(reason) : reason;
-      addLog(`[Bot] Kicked: ${kickReason}`);
-      botState.connected = false;
-      botState.errors.push({
-        type: "kicked",
-        reason: kickReason,
-        time: Date.now(),
-      });
-      clearAllIntervals();
-
-      const reasonStr = String(kickReason).toLowerCase();
-      if (
-        reasonStr.includes("throttl") ||
-        reasonStr.includes("wait before reconnect") ||
-        reasonStr.includes("too fast")
-      ) {
-        addLog(
-          "[Bot] Throttle kick detected - will use extended reconnect delay",
-        );
-        botState.wasThrottled = true;
       }
 
-      if (
-        config.discord &&
-        config.discord.events &&
-        config.discord.events.disconnect
-      ) {
-        sendDiscordWebhook(`[!] **Kicked**: ${kickReason}`, 0xff0000);
+      mgr.spawnHandled = false;
+      mgr.state.connected = false;
+      mgr.log(`[Bot] Connecting to ${botConfig.server.ip}:${botConfig.server.port}...`);
+
+      try {
+        const botVersion =
+          botConfig.server.version && botConfig.server.version.trim() !== ""
+            ? botConfig.server.version
+            : false;
+        const currentBot = mineflayer.createBot({
+          username: botConfig["bot-account"].username,
+          password: botConfig["bot-account"].password || undefined,
+          auth: botConfig["bot-account"].type,
+          host: botConfig.server.ip,
+          port: botConfig.server.port,
+          version: botVersion,
+          hideErrors: false,
+          checkTimeoutInterval: 600000,
+        });
+        mgr.bot = currentBot;
+
+        // Protect Velocity configuration transitions, stale moves, NaN values, and 1.21.2+ tick_end.
+        guardProtocolStateWrites(currentBot, (m) => mgr.log(m));
+
+        // Prevent mineflayer 4.35.0 crash on non-JSON base64 skin textures.
+        sanitizeInvalidSkinTextures(currentBot);
+
+        // Handle 1.21.6+ native Dialog UI authentication BEFORE spawn.
+        const dialogAuthState = setupDialogAuth(currentBot, botConfig, (m) => mgr.log(m));
+
+        currentBot.loadPlugin(pathfinder);
+
+        if (mgr.connectionTimeoutId) clearTimeout(mgr.connectionTimeoutId);
+        mgr.connectionTimeoutId = setTimeout(() => {
+          mgr.connectionTimeoutId = null;
+          if (!mgr.running || mgr.bot !== currentBot || mgr.state.connected) return;
+          mgr.log("[Bot] Connection timeout - no spawn received");
+          mgr.bot = null;
+          try {
+            currentBot.removeAllListeners();
+            currentBot.end();
+          } catch (_) {}
+          mgr.scheduleReconnect();
+        }, 150000);
+
+        currentBot._client.on("state", (newState, oldState) => {
+          if (mgr.bot !== currentBot) return;
+          if (newState === "configuration" && oldState === "play") {
+            mgr.state.connected = false;
+            mgr.log("[Bot] Server switching (play -> configuration), pausing actions...");
+          } else if (newState === "play" && oldState === "configuration" && mgr.spawnHandled) {
+            mgr.state.connected = true;
+            mgr.state.lastActivity = Date.now();
+            mgr.log("[Bot] Re-entered play state, resuming actions.");
+          }
+        });
+
+        currentBot.once("spawn", () => {
+          if (!mgr.running || mgr.bot !== currentBot || mgr.spawnHandled) return;
+          mgr.spawnHandled = true;
+          if (mgr.connectionTimeoutId) {
+            clearTimeout(mgr.connectionTimeoutId);
+            mgr.connectionTimeoutId = null;
+          }
+          mgr.state.connected = true;
+          mgr.state.lastActivity = Date.now();
+          mgr.state.reconnectAttempts = 0;
+          mgr.state.startTime = Date.now();
+          mgr.isReconnecting = false;
+
+          mgr.log(`[Bot] [+] Successfully spawned! (Version: ${currentBot.version})`);
+          if (config.discord && config.discord.events && config.discord.events.connect) {
+            sendDiscordWebhook(`[+] **${username}** connected to \`${botConfig.server.ip}\``, 0x4ade80);
+          }
+
+          const mcData = require("minecraft-data")(currentBot.version);
+          const defaultMove = new Movements(currentBot, mcData);
+          defaultMove.allowFreeMotion = false;
+          defaultMove.canDig = false;
+          defaultMove.liquidCost = 1000;
+          defaultMove.fallDamageCost = 1000;
+
+          initializeModules(mgr, currentBot, mcData, defaultMove, dialogAuthState);
+
+          mgr.addTimeout(() => {
+            if (mgr.running && mgr.bot === currentBot && mgr.state.connected && botConfig.server["try-creative"]) {
+              currentBot.chat("/gamemode creative");
+              mgr.log("[INFO] Attempted to set creative mode (requires OP)");
+            }
+          }, 3000);
+
+          currentBot.on("messagestr", (message) => {
+            if (
+              message.includes("commands.gamemode.success.self") ||
+              message.includes("Set own game mode to Creative Mode")
+            ) {
+              mgr.log("[INFO] Bot is now in Creative Mode.");
+            }
+          });
+        });
+
+        currentBot.on("kicked", (reason) => {
+          if (mgr.bot !== currentBot) return;
+          const kickReason = typeof reason === "object" ? JSON.stringify(reason) : reason;
+          mgr.log(`[Bot] Kicked: ${kickReason}`);
+          mgr.state.connected = false;
+          mgr.state.errors.push({ type: "kicked", reason: kickReason, time: Date.now() });
+          if (mgr.state.errors.length > 50) mgr.state.errors = mgr.state.errors.slice(-25);
+          mgr.clearAllTimers();
+
+          const reasonStr = String(kickReason).toLowerCase();
+          if (
+            reasonStr.includes("throttl") ||
+            reasonStr.includes("wait before reconnect") ||
+            reasonStr.includes("too fast") ||
+            reasonStr.includes("already connected")
+          ) {
+            mgr.log("[Bot] Throttle / duplicate session detected - extended reconnect delay");
+            mgr.state.wasThrottled = true;
+          }
+
+          if (config.discord && config.discord.events && config.discord.events.disconnect) {
+            sendDiscordWebhook(`[!] **${username}** kicked: ${kickReason}`, 0xff0000);
+          }
+        });
+
+        currentBot.on("end", (reason) => {
+          if (mgr.bot !== currentBot) return;
+          mgr.log(`[Bot] Disconnected: ${reason || "Unknown reason"}`);
+          mgr.state.connected = false;
+          mgr.spawnHandled = false;
+          mgr.bot = null;
+          if (mgr.connectionTimeoutId) {
+            clearTimeout(mgr.connectionTimeoutId);
+            mgr.connectionTimeoutId = null;
+          }
+          mgr.clearAllTimers();
+
+          if (config.discord && config.discord.events && config.discord.events.disconnect) {
+            sendDiscordWebhook(`[-] **${username}** disconnected: ${reason || "Unknown"}`, 0xf87171);
+          }
+
+          if (mgr.running) {
+            mgr.scheduleReconnect();
+          }
+        });
+
+        currentBot.on("error", (err) => {
+          if (mgr.bot !== currentBot) return;
+          const msg = err.message || "";
+          mgr.log(`[Bot] Error: ${msg}`);
+          mgr.state.errors.push({ type: "error", message: msg, time: Date.now() });
+          if (mgr.state.errors.length > 50) mgr.state.errors = mgr.state.errors.slice(-25);
+        });
+      } catch (err) {
+        mgr.log(`[Bot] Failed to create bot: ${err.message}`);
+        if (mgr.running) mgr.scheduleReconnect();
       }
-      // NOTE: do NOT call scheduleReconnect() here - 'end' will fire right after 'kicked' and handle it
-    });
+    },
+  };
 
-    // FIX: 'end' is the single reconnect trigger
-    bot.on("end", (reason) => {
-      addLog(`[Bot] Disconnected: ${reason || "Unknown reason"}`);
-      botState.connected = false;
-      clearAllIntervals();
-      spawnHandled = false; // reset for next connection
-
-      if (
-        config.discord &&
-        config.discord.events &&
-        config.discord.events.disconnect
-      ) {
-        sendDiscordWebhook(
-          `[-] **Disconnected**: ${reason || "Unknown"}`,
-          0xf87171,
-        );
-      }
-
-      // ALWAYS reconnect — bot must never leave the server
-      scheduleReconnect();
-    });
-
-    bot.on("error", (err) => {
-      const msg = err.message || "";
-      addLog(`[Bot] Error: ${msg}`);
-      botState.errors.push({ type: "error", message: msg, time: Date.now() });
-      // Don't reconnect on error - let 'end' event handle it
-    });
-  } catch (err) {
-    addLog(`[Bot] Failed to create bot: ${err.message}`);
-    scheduleReconnect();
-  }
-}
-
-function scheduleReconnect() {
-  clearBotTimeouts();
-
-  // FIX: don't stack reconnect if already waiting
-  if (isReconnecting) {
-    addLog("[Bot] Reconnect already scheduled, skipping duplicate.");
-    return;
-  }
-
-  isReconnecting = true;
-  botState.reconnectAttempts++;
-
-  const delay = getReconnectDelay();
-  addLog(
-    `[Bot] Reconnecting in ${delay / 1000}s (attempt #${botState.reconnectAttempts})`,
-  );
-
-  reconnectTimeoutId = setTimeout(() => {
-    reconnectTimeoutId = null;
-    isReconnecting = false;
-    createBot();
-  }, delay);
+  return mgr;
 }
 
 // ============================================================
-// MODULE INITIALIZATION
+// MODULE INITIALIZATION (per-bot)
 // ============================================================
-function initializeModules(bot, mcData, defaultMove, dialogAuthState = { handled: false }) {
-  addLog("[Modules] Initializing all modules...");
+function initializeModules(mgr, bot, mcData, defaultMove, dialogAuthState = { handled: false }) {
+  const botConfig = mgr.botConfig;
+  const botState = mgr.state;
+  const isAlive = () => mgr.running && mgr.bot === bot && botState.connected;
 
   // ---------- AUTO AUTH (REACTIVE) ----------
-  if (config.utils["auto-auth"] && config.utils["auto-auth"].enabled) {
-    const password = config.utils["auto-auth"].password;
+  if (botConfig.utils["auto-auth"] && botConfig.utils["auto-auth"].enabled) {
+    const password = botConfig.utils["auto-auth"].password;
     let authHandled = Boolean(dialogAuthState.handled);
 
     const tryAuth = (type) => {
-      if (authHandled || dialogAuthState.handled || !bot || !botState.connected) return;
+      if (authHandled || dialogAuthState.handled || !isAlive()) return;
       authHandled = true;
       if (type === "register") {
         bot.chat(`/register ${password} ${password}`);
-        addLog("[Auth] Detected register prompt - sent /register");
+        mgr.log("[Auth] Detected register prompt - sent /register");
       } else {
         bot.chat(`/login ${password}`);
-        addLog("[Auth] Detected login prompt - sent /login");
+        mgr.log("[Auth] Detected login prompt - sent /login");
       }
     };
 
@@ -1659,12 +2027,9 @@ function initializeModules(bot, mcData, defaultMove, dialogAuthState = { handled
       }
     });
 
-    // Failsafe: if no prompt after 10s, try login anyway
-    setTimeout(() => {
-      if (!authHandled && !dialogAuthState.handled && bot && botState.connected) {
-        addLog(
-          "[Auth] No prompt detected after 10s, sending /login as failsafe",
-        );
+    mgr.addTimeout(() => {
+      if (!authHandled && !dialogAuthState.handled && isAlive()) {
+        mgr.log("[Auth] No prompt detected after 10s, sending /login as failsafe");
         bot.chat(`/login ${password}`);
         authHandled = true;
       }
@@ -1672,200 +2037,148 @@ function initializeModules(bot, mcData, defaultMove, dialogAuthState = { handled
   }
 
   // ---------- CHAT MESSAGES ----------
-  if (config.utils["chat-messages"] && config.utils["chat-messages"].enabled) {
-    const messages = config.utils["chat-messages"].messages;
-    if (config.utils["chat-messages"].repeat) {
+  if (botConfig.utils["chat-messages"] && botConfig.utils["chat-messages"].enabled) {
+    const messages = botConfig.utils["chat-messages"].messages;
+    if (botConfig.utils["chat-messages"].repeat) {
       let i = 0;
-      addInterval(() => {
-        if (bot && botState.connected) {
+      mgr.addInterval(() => {
+        if (isAlive()) {
           bot.chat(messages[i]);
           botState.lastActivity = Date.now();
           i = (i + 1) % messages.length;
         }
-      }, config.utils["chat-messages"]["repeat-delay"] * 1000);
+      }, botConfig.utils["chat-messages"]["repeat-delay"] * 1000);
     } else {
       messages.forEach((msg, idx) => {
-        setTimeout(() => {
-          if (bot && botState.connected) bot.chat(msg);
+        mgr.addTimeout(() => {
+          if (isAlive()) bot.chat(msg);
         }, idx * 1000);
       });
     }
   }
 
   // ---------- MOVE TO POSITION ----------
-  // FIX: only use position goal if circle-walk is NOT enabled (they fight over pathfinder)
   if (
-    config.position &&
-    config.position.enabled &&
+    botConfig.position &&
+    botConfig.position.enabled &&
     !(
-      config.movement &&
-      config.movement["circle-walk"] &&
-      config.movement["circle-walk"].enabled
+      botConfig.movement &&
+      botConfig.movement["circle-walk"] &&
+      botConfig.movement["circle-walk"].enabled
     )
   ) {
     bot.pathfinder.setMovements(defaultMove);
     bot.pathfinder.setGoal(
-      new GoalBlock(config.position.x, config.position.y, config.position.z),
+      new GoalBlock(botConfig.position.x, botConfig.position.y, botConfig.position.z),
     );
-    addLog("[Position] Navigating to configured position...");
+    mgr.log("[Position] Navigating to configured position...");
   }
 
   // ---------- ANTI-AFK ----------
-  if (config.utils["anti-afk"] && config.utils["anti-afk"].enabled) {
-    // Arm swinging
-    addInterval(
-      () => {
-        if (!bot || !botState.connected) return;
-        try {
-          bot.swingArm();
-        } catch (e) {}
-      },
-      10000 + Math.floor(Math.random() * 50000),
-    );
+  if (botConfig.utils["anti-afk"] && botConfig.utils["anti-afk"].enabled) {
+    mgr.addInterval(() => {
+      if (!isAlive()) return;
+      try { bot.swingArm(); } catch (e) {}
+    }, 10000 + Math.floor(Math.random() * 50000));
 
-    // Hotbar cycling
-    addInterval(
-      () => {
-        if (!bot || !botState.connected) return;
-        try {
-          const slot = Math.floor(Math.random() * 9);
-          bot.setQuickBarSlot(slot);
-        } catch (e) {}
-      },
-      30000 + Math.floor(Math.random() * 90000),
-    );
+    mgr.addInterval(() => {
+      if (!isAlive()) return;
+      try { bot.setQuickBarSlot(Math.floor(Math.random() * 9)); } catch (e) {}
+    }, 30000 + Math.floor(Math.random() * 90000));
 
-    // Teabagging
-    addInterval(
-      () => {
-        if (
-          !bot ||
-          !botState.connected ||
-          typeof bot.setControlState !== "function"
-        )
-          return;
-        if (Math.random() > 0.9) {
-          let count = 2 + Math.floor(Math.random() * 4);
-          const doTeabag = () => {
-            if (count <= 0 || !bot || typeof bot.setControlState !== "function")
-              return;
-            try {
-              bot.setControlState("sneak", true);
-              setTimeout(() => {
-                if (bot && typeof bot.setControlState === "function")
-                  bot.setControlState("sneak", false);
-                count--;
-                setTimeout(doTeabag, 150);
-              }, 150);
-            } catch (e) {}
-          };
-          doTeabag();
-        }
-      },
-      120000 + Math.floor(Math.random() * 180000),
-    );
+    mgr.addInterval(() => {
+      if (!isAlive() || typeof bot.setControlState !== "function") return;
+      if (Math.random() > 0.9) {
+        let count = 2 + Math.floor(Math.random() * 4);
+        const doTeabag = () => {
+          if (count <= 0 || !isAlive() || typeof bot.setControlState !== "function") return;
+          try {
+            bot.setControlState("sneak", true);
+            mgr.addTimeout(() => {
+              if (isAlive() && typeof bot.setControlState === "function") bot.setControlState("sneak", false);
+              count--;
+              mgr.addTimeout(doTeabag, 150);
+            }, 150);
+          } catch (e) {}
+        };
+        doTeabag();
+      }
+    }, 120000 + Math.floor(Math.random() * 180000));
 
-    // FIX: micro-walk only when circle-walk is NOT running, to avoid interrupting pathfinder
     if (
       !(
-        config.movement &&
-        config.movement["circle-walk"] &&
-        config.movement["circle-walk"].enabled
+        botConfig.movement &&
+        botConfig.movement["circle-walk"] &&
+        botConfig.movement["circle-walk"].enabled
       )
     ) {
-      addInterval(
-        () => {
-          if (
-            !bot ||
-            !botState.connected ||
-            typeof bot.setControlState !== "function"
-          )
-            return;
-          try {
-            const yaw = Math.random() * Math.PI * 2;
-            bot.look(yaw, 0, true);
-            bot.setControlState("forward", true);
-            setTimeout(
-              () => {
-                if (bot && typeof bot.setControlState === "function")
-                  bot.setControlState("forward", false);
-              },
-              500 + Math.floor(Math.random() * 1500),
-            );
-            botState.lastActivity = Date.now();
-          } catch (e) {
-            addLog("[AntiAFK] Walk error:", e.message);
-          }
-        },
-        120000 + Math.floor(Math.random() * 360000),
-      );
+      mgr.addInterval(() => {
+        if (!isAlive() || typeof bot.setControlState !== "function") return;
+        try {
+          const yaw = Math.random() * Math.PI * 2;
+          bot.look(yaw, 0, true);
+          bot.setControlState("forward", true);
+          mgr.addTimeout(() => {
+            if (isAlive() && typeof bot.setControlState === "function") bot.setControlState("forward", false);
+          }, 500 + Math.floor(Math.random() * 1500));
+          botState.lastActivity = Date.now();
+        } catch (e) {
+          mgr.log("[AntiAFK] Walk error:", e.message);
+        }
+      }, 120000 + Math.floor(Math.random() * 360000));
     }
 
-    if (config.utils["anti-afk"].sneak) {
+    if (botConfig.utils["anti-afk"].sneak) {
       try {
-        if (typeof bot.setControlState === "function")
-          bot.setControlState("sneak", true);
+        if (typeof bot.setControlState === "function") bot.setControlState("sneak", true);
       } catch (e) {}
     }
   }
 
   // ---------- MOVEMENT MODULES ----------
-  // FIX: check top-level movement.enabled flag
-  if (config.movement && config.movement.enabled !== false) {
-    // FIX: circle-walk and random-jump both jump - only run one jumping mechanism
-    // random-jump is skipped if anti-afk jump is handled elsewhere; we only use random-jump here
-    if (
-      config.movement["circle-walk"] &&
-      config.movement["circle-walk"].enabled
-    ) {
-      startCircleWalk(bot, defaultMove);
-    }
-    // FIX: only run random-jump if circle-walk is NOT running (circle-walk also keeps bot moving)
-    if (
-      config.movement["random-jump"] &&
-      config.movement["random-jump"].enabled &&
-      !(
-        config.movement["circle-walk"] && config.movement["circle-walk"].enabled
-      )
-    ) {
-      startRandomJump(bot);
+  if (botConfig.movement && botConfig.movement.enabled !== false) {
+    if (botConfig.movement["circle-walk"] && botConfig.movement["circle-walk"].enabled) {
+      startCircleWalk(mgr, bot, defaultMove);
     }
     if (
-      config.movement["look-around"] &&
-      config.movement["look-around"].enabled
+      botConfig.movement["random-jump"] &&
+      botConfig.movement["random-jump"].enabled &&
+      !(botConfig.movement["circle-walk"] && botConfig.movement["circle-walk"].enabled)
     ) {
-      startLookAround(bot);
+      startRandomJump(mgr, bot);
+    }
+    if (botConfig.movement["look-around"] && botConfig.movement["look-around"].enabled) {
+      startLookAround(mgr, bot);
     }
   }
 
   // ---------- CUSTOM MODULES ----------
-  // FIX: avoidMobs AND combatModule conflict - if combat is enabled, don't run avoidMobs at the same time
-  if (config.modules.avoidMobs && !config.modules.combat) {
-    avoidMobs(bot);
+  if (botConfig.modules.avoidMobs && !botConfig.modules.combat) {
+    avoidMobs(mgr, bot);
   }
-  if (config.modules.combat) {
-    combatModule(bot, mcData);
+  if (botConfig.modules.combat) {
+    combatModule(mgr, bot, mcData);
   }
-  if (config.modules.beds) {
-    bedModule(bot, mcData);
+  if (botConfig.modules.beds) {
+    bedModule(mgr, bot, mcData);
   }
-  if (config.modules.chat) {
-    chatModule(bot);
+  if (botConfig.modules.chat) {
+    chatModule(mgr, bot);
   }
 
-  addLog("[Modules] All modules initialized!");
+  mgr.log("[Modules] All modules initialized!");
 }
 
 // ============================================================
-// MOVEMENT HELPERS
+// MOVEMENT HELPERS (per-bot)
 // ============================================================
-function startCircleWalk(bot, defaultMove) {
-  const radius = config.movement["circle-walk"].radius;
+function startCircleWalk(mgr, bot, defaultMove) {
+  const radius = mgr.botConfig.movement["circle-walk"].radius;
   let angle = 0;
   let lastPathTime = 0;
 
-  addInterval(() => {
-    if (!bot || !botState.connected) return;
+  mgr.addInterval(() => {
+    if (!mgr.running || mgr.bot !== bot || !mgr.state.connected || !bot.entity) return;
     const now = Date.now();
     if (now - lastPathTime < 2000) return;
     lastPathTime = now;
@@ -1874,197 +2187,154 @@ function startCircleWalk(bot, defaultMove) {
       const z = bot.entity.position.z + Math.sin(angle) * radius;
       bot.pathfinder.setMovements(defaultMove);
       bot.pathfinder.setGoal(
-        new GoalBlock(
-          Math.floor(x),
-          Math.floor(bot.entity.position.y),
-          Math.floor(z),
-        ),
+        new GoalBlock(Math.floor(x), Math.floor(bot.entity.position.y), Math.floor(z)),
       );
       angle += Math.PI / 4;
-      botState.lastActivity = Date.now();
+      mgr.state.lastActivity = Date.now();
     } catch (e) {
-      addLog("[CircleWalk] Error:", e.message);
+      mgr.log("[CircleWalk] Error:", e.message);
     }
-  }, config.movement["circle-walk"].speed);
+  }, mgr.botConfig.movement["circle-walk"].speed);
 }
 
-function startRandomJump(bot) {
-  addInterval(() => {
-    if (
-      !bot ||
-      !botState.connected ||
-      typeof bot.setControlState !== "function"
-    )
-      return;
+function startRandomJump(mgr, bot) {
+  mgr.addInterval(() => {
+    if (!mgr.running || mgr.bot !== bot || !mgr.state.connected || typeof bot.setControlState !== "function") return;
     try {
       bot.setControlState("jump", true);
-      setTimeout(() => {
-        if (bot && typeof bot.setControlState === "function")
+      mgr.addTimeout(() => {
+        if (mgr.running && mgr.bot === bot && typeof bot.setControlState === "function") {
           bot.setControlState("jump", false);
+        }
       }, 300);
-      botState.lastActivity = Date.now();
+      mgr.state.lastActivity = Date.now();
     } catch (e) {
-      addLog("[RandomJump] Error:", e.message);
+      mgr.log("[RandomJump] Error:", e.message);
     }
-  }, config.movement["random-jump"].interval);
+  }, mgr.botConfig.movement["random-jump"].interval);
 }
 
-function startLookAround(bot) {
-  addInterval(() => {
-    if (!bot || !botState.connected) return;
+function startLookAround(mgr, bot) {
+  mgr.addInterval(() => {
+    if (!mgr.running || mgr.bot !== bot || !mgr.state.connected) return;
     try {
       const yaw = Math.random() * Math.PI * 2 - Math.PI;
       const pitch = (Math.random() * Math.PI) / 2 - Math.PI / 4;
       bot.look(yaw, pitch, false);
-      botState.lastActivity = Date.now();
+      mgr.state.lastActivity = Date.now();
     } catch (e) {
-      addLog("[LookAround] Error:", e.message);
+      mgr.log("[LookAround] Error:", e.message);
     }
-  }, config.movement["look-around"].interval);
+  }, mgr.botConfig.movement["look-around"].interval);
 }
 
 // ============================================================
-// CUSTOM MODULES
+// CUSTOM MODULES (per-bot)
 // ============================================================
-
-// Avoid mobs/players
-// FIX: e.username only exists on players; use e.name for mobs - now handled properly
-function avoidMobs(bot) {
+function avoidMobs(mgr, bot) {
   const safeDistance = 5;
-  addInterval(() => {
-    if (
-      !bot ||
-      !botState.connected ||
-      typeof bot.setControlState !== "function"
-    )
-      return;
+  mgr.addInterval(() => {
+    if (!mgr.running || mgr.bot !== bot || !mgr.state.connected || !bot.entity || typeof bot.setControlState !== "function") return;
     try {
       const entities = Object.values(bot.entities).filter(
-        (e) =>
-          e.type === "mob" ||
-          (e.type === "player" && e.username !== bot.username),
+        (e) => e.type === "mob" || (e.type === "player" && e.username !== bot.username),
       );
       for (const e of entities) {
         if (!e.position) continue;
-        const distance = bot.entity.position.distanceTo(e.position);
-        if (distance < safeDistance) {
+        if (bot.entity.position.distanceTo(e.position) < safeDistance) {
           bot.setControlState("back", true);
-          setTimeout(() => {
-            if (bot && typeof bot.setControlState === "function")
+          mgr.addTimeout(() => {
+            if (mgr.running && mgr.bot === bot && typeof bot.setControlState === "function") {
               bot.setControlState("back", false);
+            }
           }, 500);
           break;
         }
       }
     } catch (e) {
-      addLog("[AvoidMobs] Error:", e.message);
+      mgr.log("[AvoidMobs] Error:", e.message);
     }
   }, 2000);
 }
 
-// Combat module
-// FIX: attack cooldown for 1.9+ (600ms minimum between attacks)
-// FIX: lock onto a target for multiple ticks instead of randomly switching every tick
-// FIX: autoEat - use i.foodPoints directly (mineflayer item property) instead of broken mcData lookup
-function combatModule(bot, mcData) {
+function combatModule(mgr, bot) {
   let lastAttackTime = 0;
   let lockedTarget = null;
   let lockedTargetExpiry = 0;
 
-  // FIX: use physicsTick (not the deprecated physicTick)
   bot.on("physicsTick", () => {
-    if (!bot || !botState.connected) return;
-    if (!config.combat["attack-mobs"]) return;
+    if (!mgr.running || mgr.bot !== bot || !mgr.state.connected || !bot.entity) return;
+    if (!mgr.botConfig.combat["attack-mobs"]) return;
 
     const now = Date.now();
-    // FIX: 1.9+ attack cooldown - respect at least 600ms between swings
     if (now - lastAttackTime < 620) return;
 
     try {
-      // FIX: only pick a new target if current one is gone or lock expired
       if (
         lockedTarget &&
         now < lockedTargetExpiry &&
         bot.entities[lockedTarget.id] &&
         lockedTarget.position
       ) {
-        const dist = bot.entity.position.distanceTo(lockedTarget.position);
-        if (dist < 4) {
+        if (bot.entity.position.distanceTo(lockedTarget.position) < 4) {
           bot.attack(lockedTarget);
           lastAttackTime = now;
           return;
-        } else {
-          lockedTarget = null;
         }
+        lockedTarget = null;
       }
 
-      // Pick a new target
       const mobs = Object.values(bot.entities).filter(
-        (e) =>
-          e.type === "mob" &&
-          e.position &&
-          bot.entity.position.distanceTo(e.position) < 4,
+        (e) => e.type === "mob" && e.position && bot.entity.position.distanceTo(e.position) < 4,
       );
       if (mobs.length > 0) {
         lockedTarget = mobs[0];
-        lockedTargetExpiry = now + 3000; // stick to same mob for 3 seconds
+        lockedTargetExpiry = now + 3000;
         bot.attack(lockedTarget);
         lastAttackTime = now;
       }
     } catch (e) {
-      addLog("[Combat] Error:", e.message);
+      mgr.log("[Combat] Error:", e.message);
     }
   });
 
-  // FIX: autoEat - check foodPoints property on the item directly (works reliably)
   bot.on("health", () => {
-    if (!config.combat["auto-eat"]) return;
+    if (!mgr.running || mgr.bot !== bot || !mgr.botConfig.combat["auto-eat"]) return;
     try {
       if (bot.food < 14) {
-        const food = bot.inventory
-          .items()
-          .find((i) => i.foodPoints && i.foodPoints > 0);
+        const food = bot.inventory.items().find((i) => i.foodPoints && i.foodPoints > 0);
         if (food) {
-          bot
-            .equip(food, "hand")
+          bot.equip(food, "hand")
             .then(() => bot.consume())
-            .catch((e) => addLog("[AutoEat] Error:", e.message));
+            .catch((e) => mgr.log("[AutoEat] Error:", e.message));
         }
       }
     } catch (e) {
-      addLog("[AutoEat] Error:", e.message);
+      mgr.log("[AutoEat] Error:", e.message);
     }
   });
 }
 
-// Bed module
-// FIX: bot.isSleeping can be stale; use a local isTryingToSleep guard to prevent double-sleep errors
-// FIX: place-night was false in default settings - documentation note added
-function bedModule(bot, mcData) {
+function bedModule(mgr, bot) {
   let isTryingToSleep = false;
 
-  addInterval(async () => {
-    if (!bot || !botState.connected) return;
-    if (!config.beds["place-night"]) return; // FIX: check flag (was always skipping before)
+  mgr.addInterval(async () => {
+    if (!mgr.running || mgr.bot !== bot || !mgr.state.connected) return;
+    if (!mgr.botConfig.beds["place-night"]) return;
 
     try {
-      const isNight =
-        bot.time.timeOfDay >= 12500 && bot.time.timeOfDay <= 23500;
-
-      // FIX: use local guard instead of stale bot.isSleeping
+      const isNight = bot.time.timeOfDay >= 12500 && bot.time.timeOfDay <= 23500;
       if (isNight && !isTryingToSleep) {
         const bedBlock = bot.findBlock({
           matching: (block) => block.name.includes("bed"),
           maxDistance: 8,
         });
-
         if (bedBlock) {
           isTryingToSleep = true;
           try {
             await bot.sleep(bedBlock);
-            addLog("[Bed] Sleeping...");
-          } catch (e) {
-            // Can't sleep - maybe not night enough or monsters nearby
+            mgr.log("[Bed] Sleeping...");
+          } catch (_) {
           } finally {
             isTryingToSleep = false;
           }
@@ -2072,19 +2342,18 @@ function bedModule(bot, mcData) {
       }
     } catch (e) {
       isTryingToSleep = false;
-      addLog("[Bed] Error:", e.message);
+      mgr.log("[Bed] Error:", e.message);
     }
   }, 10000);
 }
 
-// Chat module
-// FIX: wire up discord.events.chat flag
-function chatModule(bot) {
+function chatModule(mgr, bot) {
   bot.on("chat", (username, message) => {
-    if (!bot || username === bot.username) return;
+    if (!mgr.running || mgr.bot !== bot || username === bot.username) return;
+    // Ignore messages from sibling bot accounts to prevent reply loops
+    if (botManagers.some((m) => m.username === username)) return;
 
     try {
-      // FIX: send chat events to Discord if enabled
       if (
         config.discord &&
         config.discord.enabled &&
@@ -2094,7 +2363,7 @@ function chatModule(bot) {
         sendDiscordWebhook(`💬 **${username}**: ${message}`, 0x7289da);
       }
 
-      if (config.chat && config.chat.respond) {
+      if (mgr.botConfig.chat && mgr.botConfig.chat.respond) {
         const lowerMsg = message.toLowerCase();
         if (lowerMsg.includes("hello") || lowerMsg.includes("hi")) {
           bot.chat(`Hello, ${username}!`);
@@ -2105,13 +2374,13 @@ function chatModule(bot) {
         }
       }
     } catch (e) {
-      addLog("[Chat] Error:", e.message);
+      mgr.log("[Chat] Error:", e.message);
     }
   });
 }
 
 // ============================================================
-// CONSOLE COMMANDS
+// CONSOLE COMMANDS (stdin)
 // ============================================================
 const readline = require("readline");
 const rl = readline.createInterface({
@@ -2121,29 +2390,49 @@ const rl = readline.createInterface({
 });
 
 rl.on("line", (line) => {
-  if (!bot || !botState.connected) {
-    addLog("[Console] Bot not connected");
+  const trimmed = line.trim();
+  if (!trimmed) return;
+
+  if (trimmed === "status") {
+    botManagers.forEach((m) => {
+      const s = m.getSummary();
+      addLog(`[Status] #${s.id} ${s.username}: ${s.status} | Uptime: ${formatUptime(s.uptime)}`);
+    });
     return;
   }
 
-  const trimmed = line.trim();
-  if (trimmed.startsWith("say ")) {
-    bot.chat(trimmed.slice(4));
-  } else if (trimmed.startsWith("cmd ")) {
-    bot.chat("/" + trimmed.slice(4));
-  } else if (trimmed === "status") {
-    addLog(
-      `Connected: ${botState.connected}, Uptime: ${formatUptime(Math.floor((Date.now() - botState.startTime) / 1000))}`,
-    );
-  } else {
-    bot.chat(trimmed);
+  const startMatch = trimmed.match(/^start\s+(\d+)$/i);
+  if (startMatch) {
+    const mgr = findBotManager(startMatch[1]);
+    if (mgr && !mgr.running) { mgr.start(0); saveSettingsEnabledState(); }
+    return;
   }
+
+  const stopMatch = trimmed.match(/^stop\s+(\d+)$/i);
+  if (stopMatch) {
+    const mgr = findBotManager(stopMatch[1]);
+    if (mgr && mgr.running) { mgr.stop(); saveSettingsEnabledState(); }
+    return;
+  }
+
+  const online = botManagers.filter((m) => m.running && m.bot && m.state.connected);
+  if (online.length === 0) {
+    addLog("[Console] No bots connected");
+    return;
+  }
+
+  const msg = trimmed.startsWith("say ")
+    ? trimmed.slice(4)
+    : trimmed.startsWith("cmd ")
+      ? "/" + trimmed.slice(4)
+      : trimmed;
+  online.forEach((m) => {
+    try { m.bot.chat(msg); } catch (_) {}
+  });
 });
 
 // ============================================================
 // DISCORD WEBHOOK INTEGRATION
-// FIX: use Buffer.byteLength for Content-Length (handles non-ASCII usernames correctly)
-// FIX: rate limiting to avoid spam when bot is flapping
 // ============================================================
 function sendDiscordWebhook(content, color = 0x0099ff) {
   if (
@@ -2154,7 +2443,6 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
   )
     return;
 
-  // FIX: Discord rate limiting - skip if sent too recently
   const now = Date.now();
   if (now - lastDiscordSend < DISCORD_RATE_LIMIT_MS) {
     addLog("[Discord] Rate limited - skipping webhook");
@@ -2170,7 +2458,7 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
     embeds: [
       {
         description: content,
-        color: color,
+        color,
         timestamp: new Date().toISOString(),
         footer: { text: "Slobos AFK Bot" },
       },
@@ -2184,38 +2472,26 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      // FIX: use Buffer.byteLength instead of payload.length - handles non-ASCII (e.g. usernames with accents/emoji)
       "Content-Length": Buffer.byteLength(payload, "utf8"),
     },
   };
 
-  const req = protocol.request(options, (res) => {
-    // Silent success
-  });
-
+  const req = protocol.request(options, () => {});
   req.on("error", (e) => {
     addLog(`[Discord] Error sending webhook: ${e.message}`);
   });
-
   req.write(payload);
   req.end();
 }
 
 // ============================================================
-// CRASH RECOVERY - IMMORTAL MODE
-// FIX: guard against uncaughtException stacking reconnects when isReconnecting is already true
+// CRASH RECOVERY - IMMORTAL MODE (multi-bot safe)
 // ============================================================
 process.on("uncaughtException", (err) => {
   const msg = err.message || "Unknown";
   addLog(`[FATAL] Uncaught Exception: ${msg}`);
   if (err && err.stack) {
     addLog(`[FATAL] Stack: ${err.stack.split("\n").slice(1, 5).map((s) => s.trim()).join(" | ")}`);
-  }
-  botState.errors.push({ type: "uncaught", message: msg, time: Date.now() });
-
-  // Cap errors array to prevent memory leak over long uptimes
-  if (botState.errors.length > 100) {
-    botState.errors = botState.errors.slice(-50);
   }
 
   const isNetworkError =
@@ -2228,42 +2504,29 @@ process.on("uncaughtException", (err) => {
     msg.includes("This socket has been ended");
 
   if (isNetworkError) {
-    addLog("[FATAL] Known network/protocol error - recovering gracefully...");
+    addLog("[FATAL] Known network/protocol error - recovering disconnected bots...");
   }
 
-  // ALWAYS recover — bot must never stay disconnected
-  clearAllIntervals();
-  botState.connected = false;
-
-  // FIX: reset isReconnecting if it was stuck, then schedule reconnect
-  if (isReconnecting) {
-    addLog(
-      "[FATAL] isReconnecting was stuck - resetting before crash recovery",
-    );
-    isReconnecting = false;
-    // BUG FIX: was referencing non-existent 'reconnectTimeout' — correct name is 'reconnectTimeoutId'
-    if (reconnectTimeoutId) {
-      clearTimeout(reconnectTimeoutId);
-      reconnectTimeoutId = null;
+  // Only recover bots that are turned ON and NOT currently connected
+  botManagers.forEach((mgr) => {
+    if (!mgr.running || mgr.state.connected) return;
+    mgr.clearAllTimers();
+    if (mgr.isReconnecting) {
+      mgr.isReconnecting = false;
+      if (mgr.reconnectTimeoutId) {
+        clearTimeout(mgr.reconnectTimeoutId);
+        mgr.reconnectTimeoutId = null;
+      }
     }
-  }
-
-  setTimeout(
-    () => {
-      scheduleReconnect();
-    },
-    isNetworkError ? 5000 : 10000,
-  );
+    setTimeout(() => {
+      if (mgr.running && !mgr.state.connected) mgr.scheduleReconnect();
+    }, isNetworkError ? 5000 : 10000);
+  });
 });
 
 process.on("unhandledRejection", (reason) => {
   const msg = String(reason);
   addLog(`[FATAL] Unhandled Rejection: ${reason}`);
-  botState.errors.push({ type: "rejection", message: msg, time: Date.now() });
-  if (botState.errors.length > 100) {
-    botState.errors = botState.errors.slice(-50);
-  }
-
   const isNetworkError =
     msg.includes("ETIMEDOUT") ||
     msg.includes("ECONNRESET") ||
@@ -2272,38 +2535,54 @@ process.on("unhandledRejection", (reason) => {
     msg.includes("timed out") ||
     msg.includes("PartialReadError");
 
-  if (isNetworkError && !isReconnecting) {
-    addLog("[FATAL] Network rejection — triggering reconnect...");
-    clearAllIntervals();
-    botState.connected = false;
-    if (bot) {
-      try { bot.end(); } catch (_) {}
-      bot = null;
-    }
-    scheduleReconnect();
+  if (isNetworkError) {
+    botManagers.forEach((mgr) => {
+      if (mgr.running && !mgr.state.connected && !mgr.isReconnecting) {
+        mgr.clearAllTimers();
+        mgr.scheduleReconnect();
+      }
+    });
   }
 });
 
 process.on("SIGTERM", () => {
-  addLog("[System] SIGTERM received — ignoring, bot will stay alive.");
+  addLog("[System] SIGTERM received — ignoring, bots will stay alive.");
 });
 
 process.on("SIGINT", () => {
-  addLog("[System] SIGINT received — ignoring, bot will stay alive.");
+  addLog("[System] SIGINT received — ignoring, bots will stay alive.");
 });
 
-// =============================
-//===============================
-// START THE BOT
 // ============================================================
+// INITIALIZE & START ALL ENABLED BOTS (staggered)
+// ============================================================
+const configuredBots =
+  Array.isArray(config.bots) && config.bots.length > 0
+    ? config.bots
+    : [Object.assign({}, config["bot-account"], { enabled: true })];
+
+botManagers = configuredBots.map((acc, idx) => createBotManager(acc, idx));
+
+const staggerDelay =
+  config["multi-bot"] && typeof config["multi-bot"]["stagger-delay"] === "number"
+    ? config["multi-bot"]["stagger-delay"]
+    : 6000;
+
 addLog("=".repeat(50));
-addLog("  Minecraft AFK Bot v2.5 - Bug-Fixed Edition");
+addLog("  Minecraft AFK Bot v3.0 - Multi-Bot Edition");
 addLog("=".repeat(50));
 addLog(`Server: ${config.server.ip}:${config.server.port}`);
 addLog(`Version: ${config.server.version}`);
-addLog(
-  `Auto-Reconnect: ${config.utils["auto-reconnect"] ? "Enabled" : "Disabled"}`,
-);
+addLog(`Accounts configured: ${botManagers.length} (enabled: ${botManagers.filter((m) => m.enabled).length})`);
+addLog(`Stagger delay: ${staggerDelay}ms`);
 addLog("=".repeat(50));
 
-createBot();
+let enabledIndex = 0;
+botManagers.forEach((mgr) => {
+  if (mgr.enabled) {
+    mgr.start(enabledIndex * staggerDelay);
+    enabledIndex++;
+  } else {
+    mgr.log("[Bot] Account is OFF (enable from dashboard or settings.json)");
+  }
+});
