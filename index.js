@@ -1823,6 +1823,13 @@ function createBotManager(account, index) {
           botConfig.server.version && botConfig.server.version.trim() !== ""
             ? botConfig.server.version
             : false;
+        const multiBotCfg = botConfig["multi-bot"] || {};
+        const configuredViewDist =
+          typeof multiBotCfg["view-distance"] === "number"
+            ? multiBotCfg["view-distance"]
+            : botManagers.length > 1
+              ? 2
+              : "normal";
         const currentBot = mineflayer.createBot({
           username: botConfig["bot-account"].username,
           password: botConfig["bot-account"].password || undefined,
@@ -1830,6 +1837,7 @@ function createBotManager(account, index) {
           host: botConfig.server.ip,
           port: botConfig.server.port,
           version: botVersion,
+          viewDistance: configuredViewDist,
           hideErrors: false,
           checkTimeoutInterval: 600000,
         });
@@ -1844,7 +1852,13 @@ function createBotManager(account, index) {
         // Handle 1.21.6+ native Dialog UI authentication BEFORE spawn.
         const dialogAuthState = setupDialogAuth(currentBot, botConfig, (m) => mgr.log(m));
 
-        currentBot.loadPlugin(pathfinder);
+        const lightMode =
+          typeof multiBotCfg["light-mode"] === "boolean"
+            ? multiBotCfg["light-mode"]
+            : botManagers.length > 1;
+        if (!lightMode) {
+          currentBot.loadPlugin(pathfinder);
+        }
 
         if (mgr.connectionTimeoutId) clearTimeout(mgr.connectionTimeoutId);
         mgr.connectionTimeoutId = setTimeout(() => {
@@ -1890,11 +1904,14 @@ function createBotManager(account, index) {
           }
 
           const mcData = require("minecraft-data")(currentBot.version);
-          const defaultMove = new Movements(currentBot, mcData);
-          defaultMove.allowFreeMotion = false;
-          defaultMove.canDig = false;
-          defaultMove.liquidCost = 1000;
-          defaultMove.fallDamageCost = 1000;
+          let defaultMove = null;
+          if (!lightMode) {
+            defaultMove = new Movements(currentBot, mcData);
+            defaultMove.allowFreeMotion = false;
+            defaultMove.canDig = false;
+            defaultMove.liquidCost = 1000;
+            defaultMove.fallDamageCost = 1000;
+          }
 
           initializeModules(mgr, currentBot, mcData, defaultMove, dialogAuthState);
 
@@ -2057,8 +2074,18 @@ function initializeModules(mgr, bot, mcData, defaultMove, dialogAuthState = { ha
     }
   }
 
+  const multiBotCfg = botConfig["multi-bot"] || {};
+  const lightMode =
+    typeof multiBotCfg["light-mode"] === "boolean"
+      ? multiBotCfg["light-mode"]
+      : botManagers.length > 1;
+  if (lightMode) {
+    mgr.log("[Modules] Light mode active (skipping heavy pathfinder/bed scans for low CPU/RAM)");
+  }
+
   // ---------- MOVE TO POSITION ----------
   if (
+    !lightMode &&
     botConfig.position &&
     botConfig.position.enabled &&
     !(
@@ -2137,17 +2164,24 @@ function initializeModules(mgr, bot, mcData, defaultMove, dialogAuthState = { ha
 
   // ---------- MOVEMENT MODULES ----------
   if (botConfig.movement && botConfig.movement.enabled !== false) {
-    if (botConfig.movement["circle-walk"] && botConfig.movement["circle-walk"].enabled) {
+    const useCircleWalk =
+      !lightMode &&
+      botConfig.movement["circle-walk"] &&
+      botConfig.movement["circle-walk"].enabled;
+    if (useCircleWalk) {
       startCircleWalk(mgr, bot, defaultMove);
     }
     if (
       botConfig.movement["random-jump"] &&
       botConfig.movement["random-jump"].enabled &&
-      !(botConfig.movement["circle-walk"] && botConfig.movement["circle-walk"].enabled)
+      !useCircleWalk
     ) {
       startRandomJump(mgr, bot);
     }
-    if (botConfig.movement["look-around"] && botConfig.movement["look-around"].enabled) {
+    if (
+      botConfig.movement["look-around"] &&
+      botConfig.movement["look-around"].enabled
+    ) {
       startLookAround(mgr, bot);
     }
   }
@@ -2156,10 +2190,10 @@ function initializeModules(mgr, bot, mcData, defaultMove, dialogAuthState = { ha
   if (botConfig.modules.avoidMobs && !botConfig.modules.combat) {
     avoidMobs(mgr, bot);
   }
-  if (botConfig.modules.combat) {
+  if (botConfig.modules.combat && !lightMode) {
     combatModule(mgr, bot, mcData);
   }
-  if (botConfig.modules.beds) {
+  if (botConfig.modules.beds && !lightMode) {
     bedModule(mgr, bot, mcData);
   }
   if (botConfig.modules.chat) {
@@ -2262,7 +2296,8 @@ function combatModule(mgr, bot) {
   let lockedTarget = null;
   let lockedTargetExpiry = 0;
 
-  bot.on("physicsTick", () => {
+  // Use a lightweight 1s interval instead of 20Hz physicsTick to avoid CPU starvation across multiple bots
+  mgr.addInterval(() => {
     if (!mgr.running || mgr.bot !== bot || !mgr.state.connected || !bot.entity) return;
     if (!mgr.botConfig.combat["attack-mobs"]) return;
 
@@ -2296,7 +2331,7 @@ function combatModule(mgr, bot) {
     } catch (e) {
       mgr.log("[Combat] Error:", e.message);
     }
-  });
+  }, 1000);
 
   bot.on("health", () => {
     if (!mgr.running || mgr.bot !== bot || !mgr.botConfig.combat["auto-eat"]) return;
@@ -2552,6 +2587,19 @@ process.on("SIGTERM", () => {
 process.on("SIGINT", () => {
   addLog("[System] SIGINT received — ignoring, bots will stay alive.");
 });
+
+// ============================================================
+// EVENT LOOP LAG MONITOR (detects Railway CPU starvation)
+// ============================================================
+let lastLoopTick = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const lagMs = now - lastLoopTick - 5000;
+  lastLoopTick = now;
+  if (lagMs > 3000) {
+    addLog(`[Perf] Event loop stalled for ${lagMs}ms (high CPU load)`);
+  }
+}, 5000);
 
 // ============================================================
 // INITIALIZE & START ALL ENABLED BOTS (staggered)

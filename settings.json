@@ -18,36 +18,38 @@
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     },
     {
       "username": "Bongobultu3",
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     },
     {
       "username": "Bongobultu4",
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     },
     {
       "username": "Bongobultu5",
       "password": "",
       "authPassword": "",
       "type": "offline",
-      "enabled": true
+      "enabled": false
     }
   ],
   "multi-bot": {
-    "stagger-delay": 6000
+    "stagger-delay": 10000,
+    "view-distance": 2,
+    "light-mode": true
   },
   "server": {
-    "ip": "51.89.173.152",
-    "port": 10242,
+    "ip": "play.bdzonemc.com",
+    "port": 25565,
     "version": "1.21.11",
     "try-creative": false
   },
@@ -71,7 +73,9 @@
       "repeat": true,
       "repeat-delay": 120,
       "messages": [
-        "Hello"
+        "I'm a regular player",
+        "Subscribe to SoloPlayz!",
+        "Want Cheap Premium Server? https://discord.gg/VRMUnDkf95"
       ]
     },
     "chat-log": true,
