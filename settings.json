@@ -48,8 +48,8 @@
     "light-mode": true
   },
   "server": {
-    "ip": "51.89.173.152",
-    "port": 10242,
+    "ip": "play.royallsmp.net",
+    "port": 26147,
     "version": "1.21.11",
     "try-creative": false
   },
